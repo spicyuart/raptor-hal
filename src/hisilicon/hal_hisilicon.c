@@ -46,6 +46,8 @@
 #include "ss_mpi_vi.h"
 #include "ss_mpi_vpss.h"
 #include "ss_mpi_venc.h"
+#include "ss_mpi_region.h"
+#include "ss_mpi_sys_mem.h"
 #include "ss_mpi_sys_bind.h"
 #include "ss_mpi_isp.h"
 #include "ss_mpi_ae.h"
@@ -56,10 +58,12 @@
 #include "raptor_hal.h"
 
 #define HIS_PLATFORM_NAME "HI3516CV6XX"
-#define HIS_MAX_CHN 2 /* VPSS channels the CV610 can feed VENC from */
+#define HIS_VID_CHN 2 /* VPSS channels the CV610 can feed VENC from */
+#define HIS_MAX_CHN 4 /* encoder channels: 2 video, then up to 2 JPEG snapshot channels */
 #define HIS_PIPE 0
 #define HIS_VPSS_GRP 0
 #define HIS_MAX_PACKS 64
+#define HIS_MAX_OSD 16 /* regions in all (8 at most on one VENC channel) */
 #define HIS_MIPI_DEV "/dev/ot_mipi_rx"
 #define HIS_SNS_DIR "/usr/lib/sensors"
 
@@ -132,6 +136,20 @@ void rss_hal_set_log_func(rss_hal_log_func_t func)
     X(ss_mpi_venc_release_stream, td_s32, (ot_venc_chn, ot_venc_stream *))                         \
     X(ss_mpi_venc_get_fd, td_s32, (ot_venc_chn))                                                   \
     X(ss_mpi_venc_request_idr, td_s32, (ot_venc_chn, td_bool))                                     \
+    X(ss_mpi_venc_get_jpeg_param, td_s32, (ot_venc_chn, ot_venc_jpeg_param *))                     \
+    X(ss_mpi_venc_set_jpeg_param, td_s32, (ot_venc_chn, const ot_venc_jpeg_param *))               \
+    X(ss_mpi_vpss_get_chn_frame, td_s32, (ot_vpss_grp, ot_vpss_chn, ot_video_frame_info *, td_s32)) \
+    X(ss_mpi_vpss_release_chn_frame, td_s32, (ot_vpss_grp, ot_vpss_chn, const ot_video_frame_info *)) \
+    X(ss_mpi_sys_mmap_cached, td_void *, (td_phys_addr_t, td_u32))                                 \
+    X(ss_mpi_sys_munmap, td_s32, (const td_void *, td_u32))                                        \
+    X(ss_mpi_sys_flush_cache, td_s32, (td_phys_addr_t, td_void *, td_u32))                         \
+    X(ss_mpi_rgn_create, td_s32, (ot_rgn_handle, const ot_rgn_attr *))                             \
+    X(ss_mpi_rgn_destroy, td_s32, (ot_rgn_handle))                                                 \
+    X(ss_mpi_rgn_attach_to_chn, td_s32, (ot_rgn_handle, const ot_mpp_chn *, const ot_rgn_chn_attr *)) \
+    X(ss_mpi_rgn_detach_from_chn, td_s32, (ot_rgn_handle, const ot_mpp_chn *))                     \
+    X(ss_mpi_rgn_set_bmp, td_s32, (ot_rgn_handle, const ot_bmp *))                                 \
+    X(ss_mpi_rgn_set_chn_display_attr, td_s32,                                                     \
+      (ot_rgn_handle, const ot_mpp_chn *, const ot_rgn_chn_attr *))                                \
     X(ss_mpi_sys_bind, td_s32, (const ot_mpp_chn *, const ot_mpp_chn *))                           \
     X(ss_mpi_sys_unbind, td_s32, (const ot_mpp_chn *, const ot_mpp_chn *))                         \
     X(ss_mpi_isp_mem_init, td_s32, (ot_vi_pipe))                                                   \
@@ -240,6 +258,10 @@ typedef struct {
     bool open;
     bool started;
     bool held;
+    bool jpeg;     /* a JPEG snapshot channel, fed from VPSS channel vsrc */
+    int vsrc;
+    uint8_t *jbuf; /* the JPEG packs joined into one frame */
+    uint32_t jcap;
     rss_video_config_t cfg;
     int fd;
     ot_venc_stream stream;
@@ -266,6 +288,12 @@ struct rss_hal_ctx {
 
     his_chn_t chn[HIS_MAX_CHN];
     int64_t pts_offset_us; /* MPP clock to CLOCK_MONOTONIC */
+    struct his_osd {
+        bool used, attached, show;
+        int w, h, x, y, layer, grp;
+        uint32_t fg_alpha, bg_alpha;
+    } osd[HIS_MAX_OSD];
+    struct his_md *md;
     int hflip, vflip;      /* applied as VPSS chn mirror/flip: the OS04D10 sensor has no flip */
 };
 
@@ -687,11 +715,14 @@ static int his_deinit(void *vctx)
         if (ctx->chn[i].open) {
             if (ctx->chn[i].started)
                 p_ss_mpi_venc_stop_chn(i);
-            ot_mpp_chn s = {.mod_id = OT_ID_VPSS, .dev_id = HIS_VPSS_GRP, .chn_id = i};
+            ot_mpp_chn s = {.mod_id = OT_ID_VPSS, .dev_id = HIS_VPSS_GRP,
+                            .chn_id = ctx->chn[i].jpeg ? ctx->chn[i].vsrc : i};
             ot_mpp_chn d = {.mod_id = OT_ID_VENC, .dev_id = 0, .chn_id = i};
             p_ss_mpi_sys_unbind(&s, &d);
             p_ss_mpi_venc_destroy_chn(i);
-            p_ss_mpi_vpss_disable_chn(HIS_VPSS_GRP, i);
+            if (!ctx->chn[i].jpeg)
+                p_ss_mpi_vpss_disable_chn(HIS_VPSS_GRP, i);
+            free(ctx->chn[i].jbuf);
             memset(&ctx->chn[i], 0, sizeof(ctx->chn[i]));
         }
     }
@@ -778,6 +809,120 @@ static void fill_rc(ot_venc_chn_attr *a, ot_payload_type pt, rss_rc_mode_t mode,
     }
 }
 
+/*
+ * JPEG snapshots: a JPEG VENC channel bound to the VPSS channel of the video
+ * stream that has the same size. rvd starts it on demand and stops it after the
+ * frame, so it only costs memory while it exists.
+ */
+static int his_jpeg_create(rss_hal_ctx_t *ctx, int chn, const rss_video_config_t *cfg)
+{
+    his_chn_t *c = get_chn(ctx, chn);
+    ot_venc_chn_attr ea;
+    ot_venc_jpeg_param jp;
+    ot_mpp_chn dst = {.mod_id = OT_ID_VENC, .dev_id = 0, .chn_id = chn};
+    int vsrc = -1, ret = RSS_ERR_IO;
+
+    pthread_mutex_lock(&ctx->lock);
+    if (c->open) {
+        pthread_mutex_unlock(&ctx->lock);
+        return RSS_ERR_BUSY;
+    }
+    for (int i = 0; i < HIS_VID_CHN; i++) {
+        if (ctx->chn[i].open && ctx->chn[i].cfg.width == cfg->width &&
+            ctx->chn[i].cfg.height == cfg->height)
+            vsrc = i;
+    }
+    if (vsrc < 0) {
+        LOG_ERR("jpeg chn %d: no video stream of %ux%u to take frames from", chn, cfg->width,
+                cfg->height);
+        ret = RSS_ERR_NOENT;
+        goto out;
+    }
+    memset(&ea, 0, sizeof(ea));
+    ea.venc_attr.type = OT_PT_JPEG;
+    ea.venc_attr.max_pic_width = cfg->width;
+    ea.venc_attr.max_pic_height = cfg->height;
+    ea.venc_attr.pic_width = cfg->width;
+    ea.venc_attr.pic_height = cfg->height;
+    /* jpege wants w*h bytes at least, both rounded up to 16 (3686400 at 2560x1440) */
+    ea.venc_attr.buf_size = ((((cfg->width + 15) & ~15u) * ((cfg->height + 15) & ~15u)) + 63) & ~63u;
+    ea.venc_attr.is_by_frame = TD_TRUE;
+    ea.venc_attr.jpeg_attr.recv_mode = OT_VENC_PIC_RECV_SINGLE;
+    if (p_ss_mpi_venc_create_chn(chn, &ea) != TD_SUCCESS) {
+        LOG_ERR("venc create jpeg chn %d failed", chn);
+        goto out;
+    }
+    memset(&jp, 0, sizeof(jp));
+    if (p_ss_mpi_venc_get_jpeg_param(chn, &jp) == TD_SUCCESS) {
+        jp.qfactor = cfg->init_qp > 0 && cfg->init_qp < 100 ? (uint32_t)cfg->init_qp : 75;
+        p_ss_mpi_venc_set_jpeg_param(chn, &jp);
+    }
+    ot_mpp_chn src = {.mod_id = OT_ID_VPSS, .dev_id = HIS_VPSS_GRP, .chn_id = vsrc};
+    if (p_ss_mpi_sys_bind(&src, &dst) != TD_SUCCESS) {
+        LOG_ERR("bind vpss %d -> jpeg venc %d failed", vsrc, chn);
+        p_ss_mpi_venc_destroy_chn(chn);
+        goto out;
+    }
+    c->jcap = ea.venc_attr.buf_size;
+    c->jbuf = malloc(c->jcap);
+    if (!c->jbuf) {
+        p_ss_mpi_sys_unbind(&src, &dst);
+        p_ss_mpi_venc_destroy_chn(chn);
+        ret = RSS_ERR_NOMEM;
+        goto out;
+    }
+    c->cfg = *cfg;
+    c->jpeg = true;
+    c->vsrc = vsrc;
+    c->fd = p_ss_mpi_venc_get_fd(chn);
+    c->open = true;
+    ret = RSS_OK;
+out:
+    pthread_mutex_unlock(&ctx->lock);
+    return ret;
+}
+
+static int his_jpeg_get_frame(rss_hal_ctx_t *ctx, his_chn_t *c, int chn, rss_frame_t *frame)
+{
+    ot_venc_chn_status st;
+    ot_venc_stream stream;
+    ot_venc_pack packs[HIS_MAX_PACKS];
+    uint32_t len = 0;
+
+    memset(&st, 0, sizeof(st));
+    if (p_ss_mpi_venc_query_status(chn, &st) != TD_SUCCESS)
+        return RSS_ERR_IO;
+    if (st.cur_packs == 0)
+        return -EAGAIN;
+    memset(&stream, 0, sizeof(stream));
+    stream.pack = packs;
+    stream.pack_cnt = st.cur_packs < HIS_MAX_PACKS ? st.cur_packs : HIS_MAX_PACKS;
+    if (p_ss_mpi_venc_get_stream(chn, &stream, 0) != TD_SUCCESS)
+        return -EAGAIN;
+    for (uint32_t i = 0; i < stream.pack_cnt; i++) {
+        uint32_t n = packs[i].len > packs[i].offset ? packs[i].len - packs[i].offset : 0;
+
+        if (len + n > c->jcap)
+            break;
+        memcpy(c->jbuf + len, packs[i].addr + packs[i].offset, n);
+        len += n;
+    }
+    frame->timestamp = (int64_t)packs[0].pts - ctx->pts_offset_us;
+    p_ss_mpi_venc_release_stream(chn, &stream);
+    c->nals[0].data = c->jbuf;
+    c->nals[0].length = len;
+    c->nals[0].type = RSS_NAL_JPEG_FRAME;
+    c->nals[0].frame_end = true;
+    frame->is_key = true;
+    frame->nals = c->nals;
+    frame->nal_count = 1;
+    frame->codec = RSS_CODEC_JPEG;
+    frame->seq = c->seq++;
+    frame->_priv = c;
+    c->held = true;
+    return RSS_OK;
+}
+
 static int his_enc_create_channel(void *vctx, int chn, const rss_video_config_t *cfg)
 {
     rss_hal_ctx_t *ctx = vctx;
@@ -787,12 +932,15 @@ static int his_enc_create_channel(void *vctx, int chn, const rss_video_config_t 
     ot_payload_type pt;
     ot_mpp_chn src = {.mod_id = OT_ID_VPSS, .dev_id = HIS_VPSS_GRP, .chn_id = chn};
     ot_mpp_chn dst = {.mod_id = OT_ID_VENC, .dev_id = 0, .chn_id = chn};
-    uint32_t fps;
+    uint32_t fps, ref_ratio;
+    td_bool ref_share;
     int ret;
 
     if (!c || !cfg || !ctx->inited)
         return RSS_ERR_INVAL;
-    if (cfg->codec != RSS_CODEC_H264 && cfg->codec != RSS_CODEC_H265)
+    if (cfg->codec == RSS_CODEC_JPEG)
+        return his_jpeg_create(ctx, chn, cfg);
+    if (chn >= HIS_VID_CHN || (cfg->codec != RSS_CODEC_H264 && cfg->codec != RSS_CODEC_H265))
         return RSS_ERR_NOTSUP;
     pthread_mutex_lock(&ctx->lock);
     if (c->open) {
@@ -836,12 +984,22 @@ static int his_enc_create_channel(void *vctx, int chn, const rss_video_config_t 
     ea.venc_attr.buf_size = (cfg->width * cfg->height * 3 / 4 + 63) & ~63u;
     ea.venc_attr.profile = cfg->codec == RSS_CODEC_H264 ? (cfg->profile < 0 ? 1 : (uint32_t)cfg->profile) : 0;
     ea.venc_attr.is_by_frame = TD_TRUE;
+    {
+        /* Reference frame compression ratio in percent. The lower, the less MMZ the
+         * recon buffers take (70: 3.8 MB each at 2560x1440). */
+        const char *e = getenv("RSS_HISI_REF_RATIO");
+        ref_ratio = e && atoi(e) >= 70 ? (uint32_t)atoi(e) : 70;
+        /* Shared recon buffers save one 3.8 MB buffer at 2560x1440. Without that the
+         * 28 MB MMZ has no room for the JPEG channel. RSS_HISI_REF_SHARE=0 turns it off. */
+        e = getenv("RSS_HISI_REF_SHARE");
+        ref_share = e && !atoi(e) ? TD_FALSE : TD_TRUE;
+    }
     if (pt == OT_PT_H265) {
-        ea.venc_attr.h265_attr.rcn_ref_share_buf_en = TD_FALSE;
-        ea.venc_attr.h265_attr.frame_buf_ratio = 70;
+        ea.venc_attr.h265_attr.rcn_ref_share_buf_en = ref_share;
+        ea.venc_attr.h265_attr.frame_buf_ratio = ref_ratio;
     } else {
-        ea.venc_attr.h264_attr.rcn_ref_share_buf_en = TD_FALSE;
-        ea.venc_attr.h264_attr.frame_buf_ratio = 70;
+        ea.venc_attr.h264_attr.rcn_ref_share_buf_en = ref_share;
+        ea.venc_attr.h264_attr.frame_buf_ratio = ref_ratio;
     }
     fill_rc(&ea, pt, cfg->rc_mode, cfg, cfg->bitrate);
     ea.gop_attr.gop_mode = OT_VENC_GOP_MODE_NORMAL_P;
@@ -877,11 +1035,15 @@ static int his_enc_destroy_channel(void *vctx, int chn)
     if (!c || !c->open)
         return RSS_ERR_INVAL;
     pthread_mutex_lock(&ctx->lock);
+    if (c->jpeg)
+        src.chn_id = c->vsrc;
     if (c->started)
         p_ss_mpi_venc_stop_chn(chn);
     p_ss_mpi_sys_unbind(&src, &dst);
     p_ss_mpi_venc_destroy_chn(chn);
-    p_ss_mpi_vpss_disable_chn(HIS_VPSS_GRP, chn);
+    if (!c->jpeg)
+        p_ss_mpi_vpss_disable_chn(HIS_VPSS_GRP, chn);
+    free(c->jbuf);
     memset(c, 0, sizeof(*c));
     pthread_mutex_unlock(&ctx->lock);
     return RSS_OK;
@@ -985,6 +1147,8 @@ static int his_enc_get_frame(void *vctx, int chn, rss_frame_t *frame)
         return RSS_ERR_INVAL;
     if (c->held)
         return RSS_ERR_BUSY;
+    if (c->jpeg)
+        return his_jpeg_get_frame(ctx, c, chn, frame);
     memset(&st, 0, sizeof(st));
     if (p_ss_mpi_venc_query_status(chn, &st) != TD_SUCCESS)
         return RSS_ERR_IO;
@@ -1026,7 +1190,8 @@ static int his_enc_release_frame(void *vctx, int chn, rss_frame_t *frame)
     (void)frame;
     if (!c || !c->held)
         return RSS_ERR_INVAL;
-    p_ss_mpi_venc_release_stream(chn, &c->stream);
+    if (!c->jpeg) /* a JPEG frame was copied out and its stream released already */
+        p_ss_mpi_venc_release_stream(chn, &c->stream);
     c->held = false;
     return RSS_OK;
 }
@@ -1130,7 +1295,7 @@ static int his_set_flip(rss_hal_ctx_t *ctx, int h, int v)
     for (int i = 0; i < HIS_MAX_CHN; i++) {
         ot_vpss_chn_attr va;
 
-        if (!ctx->chn[i].open)
+        if (!ctx->chn[i].open || ctx->chn[i].jpeg)
             continue;
         if (p_ss_mpi_vpss_get_chn_attr(HIS_VPSS_GRP, i, &va) != TD_SUCCESS)
             ret = RSS_ERR_IO;
@@ -1170,6 +1335,532 @@ static int his_isp_get_hvflip(void *vctx, int *h, int *v)
     return RSS_OK;
 }
 
+/*
+ * OSD: one RGN overlay per region, attached to the VENC channel (rvd's OSD group
+ * is the encoder channel number). Text is drawn by rod/rvd as BGRA and converted to
+ * ARGB_1555 for the overlay (the VENC overlay takes no ARGB_8888 on this chip).
+ * The overlay is applied inside VENC, after the VPSS flip.
+ */
+static struct his_osd *osd_get(rss_hal_ctx_t *ctx, int h)
+{
+    return ctx && h >= 0 && h < HIS_MAX_OSD && ctx->osd[h].used ? &ctx->osd[h] : NULL;
+}
+
+static void osd_chn_attr(const struct his_osd *o, ot_rgn_chn_attr *ca)
+{
+    memset(ca, 0, sizeof(*ca));
+    ca->is_show = o->show ? TD_TRUE : TD_FALSE;
+    ca->type = OT_RGN_OVERLAY;
+    ca->attr.overlay_chn.point.x = o->x & ~1;
+    ca->attr.overlay_chn.point.y = o->y & ~1;
+    ca->attr.overlay_chn.fg_alpha = o->fg_alpha;
+    ca->attr.overlay_chn.bg_alpha = o->bg_alpha;
+    ca->attr.overlay_chn.layer = (uint32_t)o->layer;
+}
+
+static int his_osd_create_region(void *vctx, int *handle, const rss_osd_region_t *a)
+{
+    rss_hal_ctx_t *ctx = vctx;
+    ot_rgn_attr ra;
+    int i;
+
+    if (!ctx || !handle || !a || a->type != RSS_OSD_PIC || a->width < 2 || a->height < 2)
+        return RSS_ERR_INVAL;
+    pthread_mutex_lock(&ctx->lock);
+    for (i = 0; i < HIS_MAX_OSD && ctx->osd[i].used; i++)
+        ;
+    if (i == HIS_MAX_OSD) {
+        pthread_mutex_unlock(&ctx->lock);
+        return RSS_ERR_NOMEM;
+    }
+    memset(&ra, 0, sizeof(ra));
+    ra.type = OT_RGN_OVERLAY;
+    ra.attr.overlay.pixel_format = OT_PIXEL_FORMAT_ARGB_1555; /* VENC overlays reject ARGB_8888 */
+    ra.attr.overlay.size.width = (a->width + 1) & ~1;
+    ra.attr.overlay.size.height = (a->height + 1) & ~1;
+    ra.attr.overlay.canvas_num = 2;
+    if (p_ss_mpi_rgn_create(i, &ra) != TD_SUCCESS) {
+        LOG_ERR("rgn create %d (%dx%d) failed", i, a->width, a->height);
+        pthread_mutex_unlock(&ctx->lock);
+        return RSS_ERR_IO;
+    }
+    memset(&ctx->osd[i], 0, sizeof(ctx->osd[i]));
+    ctx->osd[i].used = true;
+    ctx->osd[i].w = (int)ra.attr.overlay.size.width;
+    ctx->osd[i].h = (int)ra.attr.overlay.size.height;
+    ctx->osd[i].x = a->x;
+    ctx->osd[i].y = a->y;
+    ctx->osd[i].layer = a->layer;
+    ctx->osd[i].fg_alpha = a->global_alpha_en ? a->fg_alpha : 255;
+    ctx->osd[i].bg_alpha = a->global_alpha_en ? a->bg_alpha : 0;
+    *handle = i;
+    pthread_mutex_unlock(&ctx->lock);
+    return RSS_OK;
+}
+
+static int his_osd_destroy_region(void *vctx, int handle)
+{
+    rss_hal_ctx_t *ctx = vctx;
+    struct his_osd *o = osd_get(ctx, handle);
+
+    if (!o)
+        return RSS_ERR_INVAL;
+    pthread_mutex_lock(&ctx->lock);
+    if (o->attached) {
+        ot_mpp_chn chn = {.mod_id = OT_ID_VENC, .dev_id = 0, .chn_id = o->grp};
+
+        p_ss_mpi_rgn_detach_from_chn(handle, &chn);
+    }
+    p_ss_mpi_rgn_destroy(handle);
+    memset(o, 0, sizeof(*o));
+    pthread_mutex_unlock(&ctx->lock);
+    return RSS_OK;
+}
+
+static int his_osd_register_region(void *vctx, int handle, int grp)
+{
+    rss_hal_ctx_t *ctx = vctx;
+    struct his_osd *o = osd_get(ctx, handle);
+    ot_mpp_chn chn = {.mod_id = OT_ID_VENC, .dev_id = 0, .chn_id = grp};
+    ot_rgn_chn_attr ca;
+
+    if (!o || o->attached)
+        return RSS_ERR_INVAL;
+    osd_chn_attr(o, &ca);
+    MPI_CHECK(p_ss_mpi_rgn_attach_to_chn(handle, &chn, &ca));
+    o->attached = true;
+    o->grp = grp;
+    return RSS_OK;
+}
+
+static int his_osd_unregister_region(void *vctx, int handle, int grp)
+{
+    rss_hal_ctx_t *ctx = vctx;
+    struct his_osd *o = osd_get(ctx, handle);
+    ot_mpp_chn chn = {.mod_id = OT_ID_VENC, .dev_id = 0, .chn_id = grp};
+
+    if (!o || !o->attached)
+        return RSS_ERR_INVAL;
+    MPI_CHECK(p_ss_mpi_rgn_detach_from_chn(handle, &chn));
+    o->attached = false;
+    return RSS_OK;
+}
+
+static int his_osd_apply(rss_hal_ctx_t *ctx, int handle)
+{
+    struct his_osd *o = osd_get(ctx, handle);
+    ot_mpp_chn chn;
+    ot_rgn_chn_attr ca;
+
+    if (!o)
+        return RSS_ERR_INVAL;
+    if (!o->attached)
+        return RSS_OK;
+    chn = (ot_mpp_chn){.mod_id = OT_ID_VENC, .dev_id = 0, .chn_id = o->grp};
+    osd_chn_attr(o, &ca);
+    MPI_CHECK(p_ss_mpi_rgn_set_chn_display_attr(handle, &chn, &ca));
+    return RSS_OK;
+}
+
+static int his_osd_set_region_attr(void *vctx, int handle, const rss_osd_region_t *a)
+{
+    struct his_osd *o = osd_get(vctx, handle);
+
+    if (!o || !a)
+        return RSS_ERR_INVAL;
+    o->x = a->x;
+    o->y = a->y;
+    o->layer = a->layer;
+    if (a->global_alpha_en) {
+        o->fg_alpha = a->fg_alpha;
+        o->bg_alpha = a->bg_alpha;
+    }
+    return his_osd_apply(vctx, handle);
+}
+
+static int his_osd_update_region_data(void *vctx, int handle, const uint8_t *data)
+{
+    struct his_osd *o = osd_get(vctx, handle);
+    ot_bmp bmp;
+
+    if (!o || !data)
+        return RSS_ERR_INVAL;
+    size_t n = (size_t)o->w * (size_t)o->h;
+    uint16_t *px = malloc(n * sizeof(*px));
+    int ret = RSS_OK;
+
+    if (!px)
+        return RSS_ERR_NOMEM;
+    /* BGRA bytes to ARGB1555: the alpha keeps one bit, so the text edge is not smooth */
+    for (size_t i = 0; i < n; i++) {
+        const uint8_t *b = data + i * 4;
+
+        px[i] = (uint16_t)((b[3] >= 128 ? 0x8000 : 0) | ((b[2] >> 3) << 10) | ((b[1] >> 3) << 5) |
+                           (b[0] >> 3));
+    }
+    bmp.pixel_format = OT_PIXEL_FORMAT_ARGB_1555;
+    bmp.width = (uint32_t)o->w;
+    bmp.height = (uint32_t)o->h;
+    bmp.data = px;
+    if (p_ss_mpi_rgn_set_bmp(handle, &bmp) != TD_SUCCESS) {
+        LOG_ERR("rgn set_bmp %d failed", handle);
+        ret = RSS_ERR_IO;
+    }
+    free(px);
+    return ret;
+}
+
+static int his_osd_show_region(void *vctx, int handle, int grp, int show, int layer)
+{
+    struct his_osd *o = osd_get(vctx, handle);
+
+    (void)grp;
+    if (!o)
+        return RSS_ERR_INVAL;
+    o->show = show ? true : false;
+    if (layer > 0)
+        o->layer = layer - 1; /* rvd passes the layer plus one */
+    return his_osd_apply(vctx, handle);
+}
+
+static int his_osd_show(void *vctx, int handle, int grp, bool show)
+{
+    return his_osd_show_region(vctx, handle, grp, show, 0);
+}
+
+static int his_osd_nop(void *vctx, int a)
+{
+    (void)vctx;
+    (void)a;
+    return RSS_OK;
+}
+
+static int his_osd_set_pool_size(void *vctx, uint32_t bytes)
+{
+    (void)vctx;
+    (void)bytes;
+    return RSS_OK;
+}
+
+/*
+ * Motion detection: software luma difference on a VPSS channel frame, with the
+ * IVE/MD hardware left out (open_ive is not loaded here, and loading modules
+ * has frozen this board). The 640x360 sub stream's channel is held at depth 1
+ * and read every skip_frame_count+1 frames. Each ROI of rvd's grid compares its
+ * luma with a slow running background; more than 2 % of the pixels off by more
+ * than the sensitivity threshold is motion.
+ * shortcut: no blob/background-model quality of the IVE MD; a lamp switching on
+ * reads as motion. Upgrade to ss_ivs_md when open_ive can be loaded safely.
+ */
+struct his_md {
+    rss_ivs_move_param_t p;
+    rss_ivs_move_result_t res;
+    uint8_t *bg;
+    int vchn;
+    bool run, have_res, depth_set;
+    pthread_t thr;
+    pthread_mutex_t m;
+    pthread_cond_t cv;
+    rss_hal_ctx_t *ctx;
+};
+
+static void md_process(struct his_md *md, const ot_video_frame *v)
+{
+    uint32_t w = v->width, h = v->height, stride = v->stride[0];
+    uint8_t *y = p_ss_mpi_sys_mmap_cached(v->phys_addr[0], stride * h);
+
+    if (!y)
+        return;
+    p_ss_mpi_sys_flush_cache(v->phys_addr[0], y, stride * h);
+    if (!md->bg) {
+        md->bg = malloc((size_t)w * h);
+        if (!md->bg) {
+            p_ss_mpi_sys_munmap(y, stride * h);
+            return;
+        }
+        for (uint32_t j = 0; j < h; j++)
+            memcpy(md->bg + (size_t)j * w, y + (size_t)j * stride, w);
+    }
+    pthread_mutex_lock(&md->m);
+    memset(&md->res, 0, sizeof(md->res));
+    for (int i = 0; i < md->p.roi_count && i < RSS_IVS_MAX_ROI; i++) {
+        int thr = 40 - (md->p.sense[i] > 4 ? 4 : md->p.sense[i]) * 6;
+        uint32_t sx = (uint32_t)md->p.roi[i].p0_x * w / (uint32_t)md->p.width;
+        uint32_t ex = ((uint32_t)md->p.roi[i].p1_x + 1) * w / (uint32_t)md->p.width;
+        uint32_t sy = (uint32_t)md->p.roi[i].p0_y * h / (uint32_t)md->p.height;
+        uint32_t ey = ((uint32_t)md->p.roi[i].p1_y + 1) * h / (uint32_t)md->p.height;
+        long cnt = 0, tot;
+
+        if (ex > w)
+            ex = w;
+        if (ey > h)
+            ey = h;
+        if (ex <= sx || ey <= sy)
+            continue;
+        tot = (long)(ex - sx) * (long)(ey - sy);
+        for (uint32_t j = sy; j < ey; j++) {
+            for (uint32_t k = sx; k < ex; k++) {
+                int c = y[(size_t)j * stride + k];
+                uint8_t *b = &md->bg[(size_t)j * w + k];
+                int d = c - *b;
+
+                if (d > thr || d < -thr)
+                    cnt++;
+                *b = (uint8_t)(*b + (d >> 3));
+            }
+        }
+        md->res.ret_roi[i] = cnt * 50 > tot ? 1 : 0;
+    }
+    md->have_res = true;
+    pthread_cond_signal(&md->cv);
+    pthread_mutex_unlock(&md->m);
+    p_ss_mpi_sys_munmap(y, stride * h);
+}
+
+static void *md_thread(void *arg)
+{
+    struct his_md *md = arg;
+    int n = 0;
+
+    while (md->run) {
+        ot_video_frame_info fi;
+
+        if (p_ss_mpi_vpss_get_chn_frame(HIS_VPSS_GRP, md->vchn, &fi, 1000) != TD_SUCCESS)
+            continue;
+        if (n++ % (md->p.skip_frame_count + 1) == 0)
+            md_process(md, &fi.video_frame);
+        p_ss_mpi_vpss_release_chn_frame(HIS_VPSS_GRP, md->vchn, &fi);
+    }
+    return NULL;
+}
+
+static int his_ivs_nop(void *vctx, int a)
+{
+    (void)vctx;
+    (void)a;
+    return RSS_OK;
+}
+
+static void *his_ivs_create_move(void *vctx, void *param)
+{
+    struct his_md *md;
+
+    (void)vctx;
+    if (!param || ((rss_ivs_move_param_t *)param)->width <= 0 || ((rss_ivs_move_param_t *)param)->height <= 0)
+        return NULL;
+    md = calloc(1, sizeof(*md));
+    if (!md)
+        return NULL;
+    md->p = *(rss_ivs_move_param_t *)param;
+    md->vchn = -1;
+    pthread_mutex_init(&md->m, NULL);
+    pthread_cond_init(&md->cv, NULL);
+    return md;
+}
+
+static int his_ivs_destroy_move(void *vctx, void *handle)
+{
+    struct his_md *md = handle;
+
+    (void)vctx;
+    if (!md)
+        return RSS_ERR_INVAL;
+    free(md->bg);
+    pthread_mutex_destroy(&md->m);
+    pthread_cond_destroy(&md->cv);
+    free(md);
+    return RSS_OK;
+}
+
+static int his_ivs_create_channel(void *vctx, int chn, void *algo)
+{
+    rss_hal_ctx_t *ctx = vctx;
+
+    (void)chn;
+    if (!algo)
+        return RSS_ERR_INVAL;
+    ctx->md = algo;
+    ctx->md->ctx = ctx;
+    return RSS_OK;
+}
+
+static int his_ivs_destroy_channel(void *vctx, int chn)
+{
+    rss_hal_ctx_t *ctx = vctx;
+
+    (void)chn;
+    ctx->md = NULL;
+    return RSS_OK;
+}
+
+static int his_ivs_register(void *vctx, int grp, int chn)
+{
+    rss_hal_ctx_t *ctx = vctx;
+    struct his_md *md = ctx->md;
+
+    (void)grp;
+    (void)chn;
+    if (!md)
+        return RSS_ERR_INVAL;
+    md->vchn = -1;
+    for (int i = 0; i < HIS_VID_CHN; i++) {
+        if (ctx->chn[i].open && !ctx->chn[i].jpeg && (int)ctx->chn[i].cfg.width == md->p.width &&
+            (int)ctx->chn[i].cfg.height == md->p.height)
+            md->vchn = i;
+    }
+    if (md->vchn < 0) {
+        LOG_ERR("motion: no video stream of %dx%d", md->p.width, md->p.height);
+        return RSS_ERR_NOENT;
+    }
+    return RSS_OK;
+}
+
+static int his_ivs_unregister(void *vctx, int chn)
+{
+    (void)vctx;
+    (void)chn;
+    return RSS_OK;
+}
+
+static int his_ivs_start(void *vctx, int chn)
+{
+    rss_hal_ctx_t *ctx = vctx;
+    struct his_md *md = ctx->md;
+    ot_vpss_chn_attr va;
+
+    (void)chn;
+    if (!md || md->vchn < 0)
+        return RSS_ERR_INVAL;
+    if (md->run)
+        return RSS_OK;
+    MPI_CHECK(p_ss_mpi_vpss_get_chn_attr(HIS_VPSS_GRP, md->vchn, &va));
+    if (va.depth < 1) {
+        va.depth = 1;
+        MPI_CHECK(p_ss_mpi_vpss_set_chn_attr(HIS_VPSS_GRP, md->vchn, &va));
+    }
+    md->run = true;
+    if (pthread_create(&md->thr, NULL, md_thread, md) != 0) {
+        md->run = false;
+        return RSS_ERR_IO;
+    }
+    return RSS_OK;
+}
+
+static int his_ivs_stop(void *vctx, int chn)
+{
+    rss_hal_ctx_t *ctx = vctx;
+    struct his_md *md = ctx->md;
+
+    (void)chn;
+    if (!md || !md->run)
+        return RSS_OK;
+    md->run = false;
+    pthread_join(md->thr, NULL);
+    return RSS_OK;
+}
+
+static int his_ivs_poll_result(void *vctx, int chn, uint32_t timeout_ms)
+{
+    rss_hal_ctx_t *ctx = vctx;
+    struct his_md *md = ctx->md;
+    struct timespec ts;
+    int r = 0;
+
+    (void)chn;
+    if (!md)
+        return RSS_ERR_INVAL;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += timeout_ms / 1000;
+    ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+    pthread_mutex_lock(&md->m);
+    while (!md->have_res && r == 0)
+        r = pthread_cond_timedwait(&md->cv, &md->m, &ts);
+    pthread_mutex_unlock(&md->m);
+    return md->have_res ? RSS_OK : RSS_ERR_TIMEOUT;
+}
+
+static int his_ivs_get_result(void *vctx, int chn, void **result)
+{
+    rss_hal_ctx_t *ctx = vctx;
+    struct his_md *md = ctx->md;
+
+    (void)chn;
+    if (!md || !result)
+        return RSS_ERR_INVAL;
+    pthread_mutex_lock(&md->m);
+    *result = &md->res; /* held until release_result */
+    return RSS_OK;
+}
+
+static int his_ivs_release_result(void *vctx, int chn, void *result)
+{
+    rss_hal_ctx_t *ctx = vctx;
+    struct his_md *md = ctx->md;
+
+    (void)chn;
+    (void)result;
+    if (!md)
+        return RSS_ERR_INVAL;
+    md->have_res = false;
+    pthread_mutex_unlock(&md->m);
+    return RSS_OK;
+}
+
+static int his_ivs_get_param(void *vctx, int chn, void *param)
+{
+    rss_hal_ctx_t *ctx = vctx;
+
+    (void)chn;
+    if (!ctx->md || !param)
+        return RSS_ERR_INVAL;
+    *(rss_ivs_move_param_t *)param = ctx->md->p;
+    return RSS_OK;
+}
+
+static int his_ivs_set_param(void *vctx, int chn, void *param)
+{
+    rss_hal_ctx_t *ctx = vctx;
+
+    (void)chn;
+    if (!ctx->md || !param)
+        return RSS_ERR_INVAL;
+    pthread_mutex_lock(&ctx->md->m);
+    ctx->md->p = *(rss_ivs_move_param_t *)param;
+    pthread_mutex_unlock(&ctx->md->m);
+    return RSS_OK;
+}
+
+static int his_enc_set_jpeg_qp(void *vctx, int chn, int qp)
+{
+    his_chn_t *c = get_chn(vctx, chn);
+    ot_venc_jpeg_param jp;
+
+    if (!c || !c->open || !c->jpeg)
+        return RSS_ERR_INVAL;
+    memset(&jp, 0, sizeof(jp));
+    MPI_CHECK(p_ss_mpi_venc_get_jpeg_param(chn, &jp));
+    jp.qfactor = qp < 1 ? 1 : qp > 99 ? 99 : (uint32_t)qp;
+    MPI_CHECK(p_ss_mpi_venc_set_jpeg_param(chn, &jp));
+    return RSS_OK;
+}
+
+static int his_enc_get_jpeg_qp(void *vctx, int chn, int *qp)
+{
+    his_chn_t *c = get_chn(vctx, chn);
+    ot_venc_jpeg_param jp;
+
+    if (!c || !c->open || !c->jpeg || !qp)
+        return RSS_ERR_INVAL;
+    memset(&jp, 0, sizeof(jp));
+    MPI_CHECK(p_ss_mpi_venc_get_jpeg_param(chn, &jp));
+    *qp = (int)jp.qfactor;
+    return RSS_OK;
+}
+
 static const rss_hal_ops_t his_ops = {
     .init = his_init,
     .deinit = his_deinit,
@@ -1195,6 +1886,36 @@ static const rss_hal_ops_t his_ops = {
     .enc_get_gop_attr = his_enc_get_gop,
     .enc_get_channel_attr = his_enc_get_channel_attr,
     .enc_get_fps = his_enc_get_fps,
+    .osd_set_pool_size = his_osd_set_pool_size,
+    .osd_create_group = his_osd_nop,
+    .osd_destroy_group = his_osd_nop,
+    .osd_create_region = his_osd_create_region,
+    .osd_destroy_region = his_osd_destroy_region,
+    .osd_register_region = his_osd_register_region,
+    .osd_unregister_region = his_osd_unregister_region,
+    .osd_set_region_attr = his_osd_set_region_attr,
+    .osd_update_region_data = his_osd_update_region_data,
+    .osd_show_region = his_osd_show_region,
+    .osd_show = his_osd_show,
+    .osd_start = his_osd_nop,
+    .osd_stop = his_osd_nop,
+    .ivs_create_group = his_ivs_nop,
+    .ivs_destroy_group = his_ivs_nop,
+    .ivs_create_channel = his_ivs_create_channel,
+    .ivs_destroy_channel = his_ivs_destroy_channel,
+    .ivs_register_channel = his_ivs_register,
+    .ivs_unregister_channel = his_ivs_unregister,
+    .ivs_start = his_ivs_start,
+    .ivs_stop = his_ivs_stop,
+    .ivs_poll_result = his_ivs_poll_result,
+    .ivs_get_result = his_ivs_get_result,
+    .ivs_release_result = his_ivs_release_result,
+    .ivs_get_param = his_ivs_get_param,
+    .ivs_set_param = his_ivs_set_param,
+    .ivs_create_move_interface = his_ivs_create_move,
+    .ivs_destroy_move_interface = his_ivs_destroy_move,
+    .enc_set_jpeg_qp = his_enc_set_jpeg_qp,
+    .enc_get_jpeg_qp = his_enc_get_jpeg_qp,
     .isp_set_hflip = his_isp_set_hflip,
     .isp_set_vflip = his_isp_set_vflip,
     .isp_get_hvflip = his_isp_get_hvflip,
@@ -1221,6 +1942,12 @@ rss_hal_ctx_t *rss_hal_create_backend(const char *backend)
     ctx->caps.max_fs_channels = 0;
     ctx->caps.max_enc_channels = HIS_MAX_CHN;
     ctx->caps.has_h265 = true;
+    ctx->caps.has_jpeg = true;
+    ctx->caps.has_osd = true;
+    ctx->caps.has_ivs = true;
+    ctx->caps.max_osd_groups = HIS_MAX_CHN;
+    ctx->caps.max_osd_regions = HIS_MAX_OSD;
+    ctx->caps.has_jpeg_qp = true;
     ctx->caps.has_set_bitrate = true;
     ctx->caps.max_sensors = 1;
     return ctx;
