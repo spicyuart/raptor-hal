@@ -1550,6 +1550,11 @@ static int his_osd_apply(rss_hal_ctx_t *ctx, int handle)
     chn = (ot_mpp_chn){.mod_id = OT_ID_VENC, .dev_id = 0, .chn_id = o->grp};
     osd_chn_attr(o, &ca);
     MPI_CHECK(p_ss_mpi_rgn_set_chn_display_attr(handle, &chn, &ca));
+    if (o->jchn) { /* the JPEG copy shows, hides and moves with it */
+        ot_mpp_chn jc = {.mod_id = OT_ID_VENC, .dev_id = 0, .chn_id = o->jchn - 1};
+
+        p_ss_mpi_rgn_set_chn_display_attr(handle, &jc, &ca);
+    }
     return RSS_OK;
 }
 
