@@ -50,7 +50,6 @@
 #include "ss_mpi_isp.h"
 #include "ss_mpi_ae.h"
 #include "ss_mpi_awb.h"
-#include "ot_buffer.h"
 #include "ot_sns_ctrl.h"
 #include "ot_mipi_rx.h"
 
@@ -511,7 +510,6 @@ static int vpss_up(rss_hal_ctx_t *ctx)
 static int sys_up(rss_hal_ctx_t *ctx)
 {
     const his_sensor_t *s = ctx->sns;
-    ot_pic_buf_attr pb;
     ot_vb_cfg vb;
     const char *e = getenv("RSS_HISI_VB_CNT");
     /*
@@ -522,17 +520,14 @@ static int sys_up(rss_hal_ctx_t *ctx)
      */
     unsigned cnt = e ? (unsigned)strtoul(e, NULL, 10) : 2;
 
-    memset(&pb, 0, sizeof(pb));
-    pb.width = s->width;
-    pb.height = s->height;
-    pb.bit_width = OT_DATA_BIT_WIDTH_8;
-    pb.pixel_format = OT_PIXEL_FORMAT_YVU_SEMIPLANAR_420;
-    pb.compress_mode = OT_COMPRESS_MODE_NONE;
-    pb.align = 0;
-
     memset(&vb, 0, sizeof(vb));
     vb.max_pool_cnt = 1;
-    vb.common_pool[0].blk_size = ot_common_get_pic_buf_size(&pb);
+    /*
+     * Linear NV12, 8 bit, no compression, 64 byte stride: 5529600 bytes at
+     * 2560x1440, the size majestic used. Not ot_common_get_pic_buf_size():
+     * that header inline needs memset_s from libsecurec at link time.
+     */
+    vb.common_pool[0].blk_size = (uint64_t)((s->width + 63u) & ~63u) * s->height * 3 / 2;
     vb.common_pool[0].blk_cnt = cnt ? cnt : 2;
 
     /* A left-over session (crashed daemon) holds the pools; ignore the result. */
