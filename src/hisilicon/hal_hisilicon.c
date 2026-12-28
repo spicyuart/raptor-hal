@@ -142,6 +142,8 @@ void rss_hal_set_log_func(rss_hal_log_func_t func)
     X(ss_mpi_venc_request_idr, td_s32, (ot_venc_chn, td_bool))                                     \
     X(ss_mpi_venc_get_jpeg_param, td_s32, (ot_venc_chn, ot_venc_jpeg_param *))                     \
     X(ss_mpi_venc_set_jpeg_param, td_s32, (ot_venc_chn, const ot_venc_jpeg_param *))               \
+    X(ss_mpi_venc_get_chn_param, td_s32, (ot_venc_chn, ot_venc_chn_param *))                       \
+    X(ss_mpi_venc_set_chn_param, td_s32, (ot_venc_chn, const ot_venc_chn_param *))                 \
     X(ss_mpi_vpss_get_chn_frame, td_s32, (ot_vpss_grp, ot_vpss_chn, ot_video_frame_info *, td_s32)) \
     X(ss_mpi_vpss_release_chn_frame, td_s32, (ot_vpss_grp, ot_vpss_chn, const ot_video_frame_info *)) \
     X(ss_mpi_sys_mmap_cached, td_void *, (td_phys_addr_t, td_u32))                                 \
@@ -903,6 +905,24 @@ static int his_jpeg_create(rss_hal_ctx_t *ctx, int chn, const rss_video_config_t
     if (p_ss_mpi_venc_get_jpeg_param(chn, &jp) == TD_SUCCESS) {
         jp.qfactor = cfg->init_qp > 0 && cfg->init_qp < 100 ? (uint32_t)cfg->init_qp : 75;
         p_ss_mpi_venc_set_jpeg_param(chn, &jp);
+    }
+    {
+        /* The JPEG channel takes every frame VPSS sends it unless told
+         * otherwise: at 2560x1440 that is 15 frames of up to 1.5 MB a second,
+         * which overwrites rvd's 1.9 MB ring before a reader gets a whole one.
+         * Thin it to the configured snapshot rate. */
+        ot_venc_chn_param cp;
+        const rss_video_config_t *vc = &ctx->chn[vsrc].cfg;
+        int sfps = vc->fps_den ? (int)(vc->fps_num / vc->fps_den) : 15;
+        int dfps = cfg->fps_den ? (int)(cfg->fps_num / cfg->fps_den) : 1;
+
+        memset(&cp, 0, sizeof(cp));
+        if (dfps > 0 && dfps < sfps && p_ss_mpi_venc_get_chn_param(chn, &cp) == TD_SUCCESS) {
+            cp.frame_rate.src_frame_rate = sfps;
+            cp.frame_rate.dst_frame_rate = dfps;
+            if (p_ss_mpi_venc_set_chn_param(chn, &cp) != TD_SUCCESS)
+                LOG_WARN("jpeg chn %d: frame rate %d/%d not set", chn, dfps, sfps);
+        }
     }
     ot_mpp_chn src = {.mod_id = OT_ID_VPSS, .dev_id = HIS_VPSS_GRP, .chn_id = vsrc};
     if (p_ss_mpi_sys_bind(&src, &dst) != TD_SUCCESS) {
