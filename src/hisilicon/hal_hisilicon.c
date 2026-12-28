@@ -1485,6 +1485,16 @@ static int his_osd_register_region(void *vctx, int handle, int grp)
     MPI_CHECK(p_ss_mpi_rgn_attach_to_chn(handle, &chn, &ca));
     o->attached = true;
     o->grp = grp;
+    /* rvd creates the JPEG channels before rod registers the regions, so
+     * the JPEG copy of this stream takes the region here too */
+    pthread_mutex_lock(&ctx->lock);
+    for (int j = HIS_VID_CHN; j < HIS_MAX_CHN; j++) {
+        if (ctx->chn[j].open && ctx->chn[j].jpeg && ctx->chn[j].vsrc == grp) {
+            osd_jpeg_attach(ctx, j, grp);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&ctx->lock);
     return RSS_OK;
 }
 
@@ -1496,6 +1506,12 @@ static int his_osd_unregister_region(void *vctx, int handle, int grp)
 
     if (!o || !o->attached)
         return RSS_ERR_INVAL;
+    if (o->jchn) {
+        ot_mpp_chn jc = {.mod_id = OT_ID_VENC, .dev_id = 0, .chn_id = o->jchn - 1};
+
+        p_ss_mpi_rgn_detach_from_chn(handle, &jc);
+        o->jchn = 0;
+    }
     MPI_CHECK(p_ss_mpi_rgn_detach_from_chn(handle, &chn));
     o->attached = false;
     return RSS_OK;
