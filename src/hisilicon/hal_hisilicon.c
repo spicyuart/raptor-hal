@@ -698,6 +698,28 @@ static int his_sys_get_timestamp(void *vctx, int64_t *ts)
     return RSS_OK;
 }
 
+/* ── framesource: none ──
+ * VI, VPSS and the bind are owned by init and enc_create_channel, so rvd's
+ * framesource steps have nothing to do. They still run (rvd calls them even
+ * when has_framesource is false), so answer OK instead of RSS_ERR_NOTSUP. */
+static int his_fs_create(void *vctx, int chn, const rss_fs_config_t *cfg)
+{
+    (void)vctx; (void)chn; (void)cfg;
+    return RSS_OK;
+}
+
+static int his_fs_chn_nop(void *vctx, int chn)
+{
+    (void)vctx; (void)chn;
+    return RSS_OK;
+}
+
+static int his_fs_depth_nop(void *vctx, int chn, int depth)
+{
+    (void)vctx; (void)chn; (void)depth;
+    return RSS_OK;
+}
+
 /* ── encoder ── */
 
 static void fill_rc(ot_venc_chn_attr *a, ot_payload_type pt, rss_rc_mode_t mode, const rss_video_config_t *cfg,
@@ -1080,6 +1102,12 @@ static const rss_hal_ops_t his_ops = {
     .deinit = his_deinit,
     .get_caps = his_get_caps,
     .sys_get_timestamp = his_sys_get_timestamp,
+    .fs_create_channel = his_fs_create,
+    .fs_destroy_channel = his_fs_chn_nop,
+    .fs_enable_channel = his_fs_chn_nop,
+    .fs_disable_channel = his_fs_chn_nop,
+    .fs_set_fifo = his_fs_depth_nop,
+    .fs_set_frame_depth = his_fs_depth_nop,
     .enc_create_channel = his_enc_create_channel,
     .enc_destroy_channel = his_enc_destroy_channel,
     .enc_start = his_enc_start,
