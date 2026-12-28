@@ -1844,8 +1844,10 @@ static int his_ivs_set_param(void *vctx, int chn, void *param)
  * audio libraries itself. The kernel side is open_aio, open_ai, open_ao and
  * open_acodec (S30hisilicon-mpp).
  * The speaker amp has an enable line: stock hw.cfg speak_gpio = 12,0,0,1 (pin 12,
- * low-level trigger). RSS_HISI_SPK_GPIO and RSS_HISI_SPK_ON (the level that turns
- * it on) override it; RSS_HISI_SPK_GPIO=-1 leaves the line alone.
+ * set high at init). High turns the amp on (heard on the HQ-X06: a tone with
+ * gpio 12 low is silent). It goes high when AO starts and low when AO stops.
+ * RSS_HISI_SPK_GPIO and RSS_HISI_SPK_ON (the level that turns it on) override
+ * it; RSS_HISI_SPK_GPIO=-1 leaves the line alone.
  */
 #define AUDIO_FUNCS(X)                                                                             \
     X(ss_mpi_audio_init, td_s32, (td_void))                                                        \
@@ -1915,7 +1917,7 @@ static void acodec_ioctl(unsigned long req, const void *arg, const char *what)
 static void spk_amp(bool on)
 {
     const char *g = getenv("RSS_HISI_SPK_GPIO"), *l = getenv("RSS_HISI_SPK_ON");
-    int pin = g ? atoi(g) : 12, lvl_on = l ? atoi(l) : 0;
+    int pin = g ? atoi(g) : 12, lvl_on = l ? atoi(l) : 1;
     char path[64];
     FILE *f;
 
