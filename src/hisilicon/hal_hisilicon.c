@@ -575,8 +575,7 @@ static int sys_up(rss_hal_ctx_t *ctx)
      * failed, get vb fail). */
     ot_vi_vpss_mode vm;
     memset(&vm, 0, sizeof(vm));
-    for (unsigned i = 0; i < OT_VI_MAX_PIPE_NUM; i++)
-        vm.mode[i] = OT_VI_ONLINE_VPSS_ONLINE;
+    vm.mode[HIS_PIPE] = OT_VI_ONLINE_VPSS_ONLINE; /* the other pipes allow only offline (0/1) */
     MPI_CHECK(p_ss_mpi_sys_set_vi_vpss_mode(&vm));
     LOG_INFO("MPP up: VB %u x %llu bytes", vb.common_pool[0].blk_cnt,
              (unsigned long long)vb.common_pool[0].blk_size);
