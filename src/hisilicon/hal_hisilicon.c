@@ -118,6 +118,7 @@ void rss_hal_set_log_func(rss_hal_log_func_t func)
     X(ss_mpi_vpss_start_grp, td_s32, (ot_vpss_grp))                                                \
     X(ss_mpi_vpss_stop_grp, td_s32, (ot_vpss_grp))                                                 \
     X(ss_mpi_vpss_set_chn_attr, td_s32, (ot_vpss_grp, ot_vpss_chn, const ot_vpss_chn_attr *))      \
+    X(ss_mpi_vpss_get_chn_attr, td_s32, (ot_vpss_grp, ot_vpss_chn, ot_vpss_chn_attr *))            \
     X(ss_mpi_vpss_enable_chn, td_s32, (ot_vpss_grp, ot_vpss_chn))                                  \
     X(ss_mpi_vpss_disable_chn, td_s32, (ot_vpss_grp, ot_vpss_chn))                                 \
     X(ss_mpi_venc_create_chn, td_s32, (ot_venc_chn, const ot_venc_chn_attr *))                     \
@@ -265,6 +266,7 @@ struct rss_hal_ctx {
 
     his_chn_t chn[HIS_MAX_CHN];
     int64_t pts_offset_us; /* MPP clock to CLOCK_MONOTONIC */
+    int hflip, vflip;      /* applied as VPSS chn mirror/flip: the OS04D10 sensor has no flip */
 };
 
 static int64_t his_mono_us(void)
@@ -814,6 +816,8 @@ static int his_enc_create_channel(void *vctx, int chn, const rss_video_config_t 
     va.frame_rate.src_frame_rate = (td_s32)ctx->sns->fps;
     va.frame_rate.dst_frame_rate = (td_s32)(fps ? fps : 15);
     va.aspect_ratio.mode = OT_ASPECT_RATIO_NONE;
+    va.mirror_en = ctx->hflip ? TD_TRUE : TD_FALSE;
+    va.flip_en = ctx->vflip ? TD_TRUE : TD_FALSE;
     ret = RSS_ERR_IO;
     if (p_ss_mpi_vpss_set_chn_attr(HIS_VPSS_GRP, chn, &va) != TD_SUCCESS ||
         p_ss_mpi_vpss_enable_chn(HIS_VPSS_GRP, chn) != TD_SUCCESS) {
@@ -1111,6 +1115,61 @@ static int his_enc_get_gop(void *vctx, int chn, uint32_t *gop)
     return RSS_OK;
 }
 
+/*
+ * Flip. The OS04D10 sensor lib has no mirror/flip hook (pfn_mirror_flip is NULL),
+ * so the picture is turned in VPSS, per channel. The state is kept for channels
+ * created later (rvd sets flip before it opens the streams).
+ */
+static int his_set_flip(rss_hal_ctx_t *ctx, int h, int v)
+{
+    int ret = RSS_OK;
+
+    pthread_mutex_lock(&ctx->lock);
+    ctx->hflip = h ? 1 : 0;
+    ctx->vflip = v ? 1 : 0;
+    for (int i = 0; i < HIS_MAX_CHN; i++) {
+        ot_vpss_chn_attr va;
+
+        if (!ctx->chn[i].open)
+            continue;
+        if (p_ss_mpi_vpss_get_chn_attr(HIS_VPSS_GRP, i, &va) != TD_SUCCESS)
+            ret = RSS_ERR_IO;
+        else {
+            va.mirror_en = ctx->hflip ? TD_TRUE : TD_FALSE;
+            va.flip_en = ctx->vflip ? TD_TRUE : TD_FALSE;
+            if (p_ss_mpi_vpss_set_chn_attr(HIS_VPSS_GRP, i, &va) != TD_SUCCESS)
+                ret = RSS_ERR_IO;
+        }
+    }
+    pthread_mutex_unlock(&ctx->lock);
+    return ret;
+}
+
+static int his_isp_set_hflip(void *vctx, int enable)
+{
+    rss_hal_ctx_t *ctx = vctx;
+
+    return his_set_flip(ctx, enable, ctx->vflip);
+}
+
+static int his_isp_set_vflip(void *vctx, int enable)
+{
+    rss_hal_ctx_t *ctx = vctx;
+
+    return his_set_flip(ctx, ctx->hflip, enable);
+}
+
+static int his_isp_get_hvflip(void *vctx, int *h, int *v)
+{
+    rss_hal_ctx_t *ctx = vctx;
+
+    if (!h || !v)
+        return RSS_ERR_INVAL;
+    *h = ctx->hflip;
+    *v = ctx->vflip;
+    return RSS_OK;
+}
+
 static const rss_hal_ops_t his_ops = {
     .init = his_init,
     .deinit = his_deinit,
@@ -1136,6 +1195,9 @@ static const rss_hal_ops_t his_ops = {
     .enc_get_gop_attr = his_enc_get_gop,
     .enc_get_channel_attr = his_enc_get_channel_attr,
     .enc_get_fps = his_enc_get_fps,
+    .isp_set_hflip = his_isp_set_hflip,
+    .isp_set_vflip = his_isp_set_vflip,
+    .isp_get_hvflip = his_isp_get_hvflip,
     /* TODO: OSD, motion (IVS), IR-cut, ISP tuning, audio, JPEG. */
 };
 
