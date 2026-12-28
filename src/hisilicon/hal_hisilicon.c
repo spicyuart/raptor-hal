@@ -48,6 +48,8 @@
 #include "ss_mpi_venc.h"
 #include "ss_mpi_region.h"
 #include "ss_mpi_sys_mem.h"
+#include "ss_mpi_audio.h"
+#include "ot_acodec.h"
 #include "ss_mpi_sys_bind.h"
 #include "ss_mpi_isp.h"
 #include "ss_mpi_ae.h"
@@ -1834,6 +1836,397 @@ static int his_ivs_set_param(void *vctx, int chn, void *param)
     return RSS_OK;
 }
 
+/*
+ * Audio through the SoC's inner codec (MPP AI/AO dev 0, chn 0). rad runs in its
+ * own process and never calls init, so the audio part loads the MPI set and the
+ * audio libraries itself. The kernel side is open_aio, open_ai, open_ao and
+ * open_acodec (S30hisilicon-mpp).
+ * The speaker amp has an enable line: stock hw.cfg speak_gpio = 12,0,0,1 (pin 12,
+ * low-level trigger). RSS_HISI_SPK_GPIO and RSS_HISI_SPK_ON (the level that turns
+ * it on) override it; RSS_HISI_SPK_GPIO=-1 leaves the line alone.
+ */
+#define AUDIO_FUNCS(X)                                                                             \
+    X(ss_mpi_audio_init, td_s32, (td_void))                                                        \
+    X(ss_mpi_ai_set_pub_attr, td_s32, (ot_audio_dev, const ot_aio_attr *))                         \
+    X(ss_mpi_ai_enable, td_s32, (ot_audio_dev))                                                    \
+    X(ss_mpi_ai_disable, td_s32, (ot_audio_dev))                                                   \
+    X(ss_mpi_ai_enable_chn, td_s32, (ot_audio_dev, ot_ai_chn))                                     \
+    X(ss_mpi_ai_disable_chn, td_s32, (ot_audio_dev, ot_ai_chn))                                    \
+    X(ss_mpi_ai_get_frame, td_s32, (ot_audio_dev, ot_ai_chn, ot_audio_frame *, ot_aec_frame *, td_s32)) \
+    X(ss_mpi_ai_release_frame, td_s32,                                                             \
+      (ot_audio_dev, ot_ai_chn, const ot_audio_frame *, const ot_aec_frame *))                     \
+    X(ss_mpi_ao_set_pub_attr, td_s32, (ot_audio_dev, const ot_aio_attr *))                         \
+    X(ss_mpi_ao_enable, td_s32, (ot_audio_dev))                                                    \
+    X(ss_mpi_ao_disable, td_s32, (ot_audio_dev))                                                   \
+    X(ss_mpi_ao_enable_chn, td_s32, (ot_audio_dev, ot_ao_chn))                                     \
+    X(ss_mpi_ao_disable_chn, td_s32, (ot_audio_dev, ot_ao_chn))                                    \
+    X(ss_mpi_ao_send_frame, td_s32, (ot_audio_dev, ot_ao_chn, const ot_audio_frame *, td_s32))     \
+    X(ss_mpi_ao_set_volume, td_s32, (ot_audio_dev, td_s32))                                        \
+    X(ss_mpi_ao_set_mute, td_s32, (ot_audio_dev, td_bool, const ot_audio_fade *))                  \
+    X(ss_mpi_ao_clr_chn_buf, td_s32, (ot_audio_dev, ot_ao_chn))
+
+#define X(name, ret, args) static ret(*p_##name) args;
+AUDIO_FUNCS(X)
+#undef X
+
+static const char *const audio_libs[] = {"libvoice_engine.so", "libdnvqe.so", "libupvqe.so",
+                                         "libss_mpi_audio.so"};
+static bool audio_loaded;
+static int acodec_fd = -1;
+static int ai_vol = 60, ao_vol = 80;
+static bool ai_on, ao_on, audio_sys;
+static ot_audio_frame ai_fr;
+static ot_aec_frame ai_aec;
+
+static int audio_load(void)
+{
+    if (audio_loaded)
+        return RSS_OK;
+    if (mpi_load() != RSS_OK)
+        return RSS_ERR_IO;
+    for (size_t i = 0; i < sizeof(audio_libs) / sizeof(audio_libs[0]); i++) {
+        if (!dlopen(audio_libs[i], RTLD_NOW | RTLD_GLOBAL)) {
+            LOG_ERR("dlopen %s: %s", audio_libs[i], dlerror());
+            return RSS_ERR_IO;
+        }
+    }
+#define X(name, ret, args)                                                                         \
+    do {                                                                                           \
+        *(void **)(&p_##name) = dlsym(RTLD_DEFAULT, #name);                                        \
+        if (!p_##name) {                                                                           \
+            LOG_ERR("missing vendor symbol %s", #name);                                            \
+            return RSS_ERR_IO;                                                                     \
+        }                                                                                          \
+    } while (0);
+    AUDIO_FUNCS(X)
+#undef X
+    audio_loaded = true;
+    return RSS_OK;
+}
+
+static void acodec_ioctl(unsigned long req, const void *arg, const char *what)
+{
+    if (acodec_fd >= 0 && ioctl(acodec_fd, req, arg) != 0)
+        LOG_WARN("acodec %s failed", what);
+}
+
+static void spk_amp(bool on)
+{
+    const char *g = getenv("RSS_HISI_SPK_GPIO"), *l = getenv("RSS_HISI_SPK_ON");
+    int pin = g ? atoi(g) : 12, lvl_on = l ? atoi(l) : 0;
+    char path[64];
+    FILE *f;
+
+    if (pin < 0)
+        return;
+    snprintf(path, sizeof(path), "/sys/class/gpio/gpio%d/value", pin);
+    if (access(path, F_OK) != 0) {
+        f = fopen("/sys/class/gpio/export", "w");
+        if (f) {
+            fprintf(f, "%d", pin);
+            fclose(f);
+        }
+        snprintf(path, sizeof(path), "/sys/class/gpio/gpio%d/direction", pin);
+        f = fopen(path, "w");
+        if (f) {
+            fputs("out", f);
+            fclose(f);
+        }
+        snprintf(path, sizeof(path), "/sys/class/gpio/gpio%d/value", pin);
+    }
+    f = fopen(path, "w");
+    if (!f) {
+        LOG_WARN("speaker amp gpio %d: %s", pin, strerror(errno));
+        return;
+    }
+    fprintf(f, "%d", on ? lvl_on : !lvl_on);
+    fclose(f);
+}
+
+static ot_audio_sample_rate his_rate(int r)
+{
+    switch (r) {
+    case 8000:
+        return OT_AUDIO_SAMPLE_RATE_8000;
+    case 16000:
+        return OT_AUDIO_SAMPLE_RATE_16000;
+    case 32000:
+        return OT_AUDIO_SAMPLE_RATE_32000;
+    case 48000:
+        return OT_AUDIO_SAMPLE_RATE_48000;
+    default:
+        return OT_AUDIO_SAMPLE_RATE_BUTT;
+    }
+}
+
+static unsigned his_codec_fs(int r)
+{
+    switch (r) {
+    case 8000:
+        return OT_ACODEC_FS_8000;
+    case 32000:
+        return OT_ACODEC_FS_32000;
+    case 48000:
+        return OT_ACODEC_FS_48000;
+    default:
+        return OT_ACODEC_FS_16000;
+    }
+}
+
+static int audio_common(const rss_audio_config_t *cfg, ot_aio_attr *a)
+{
+    int spf = cfg->samples_per_frame > 0 ? cfg->samples_per_frame : (int)cfg->sample_rate / 50;
+
+    if (audio_load() != RSS_OK)
+        return RSS_ERR_IO;
+    if (his_rate(cfg->sample_rate) == OT_AUDIO_SAMPLE_RATE_BUTT)
+        return RSS_ERR_NOTSUP;
+    if (!audio_sys) {
+        /* idempotent in a second process: rvd owns the video side */
+        p_ss_mpi_sys_init();
+        p_ss_mpi_audio_init();
+        audio_sys = true;
+    }
+    if (acodec_fd < 0)
+        acodec_fd = open("/dev/acodec", O_RDWR | O_CLOEXEC);
+    {
+        unsigned fs = his_codec_fs(cfg->sample_rate);
+
+        acodec_ioctl(OT_ACODEC_SET_I2S1_FS, &fs, "set fs");
+    }
+    memset(a, 0, sizeof(*a));
+    a->sample_rate = his_rate(cfg->sample_rate);
+    a->bit_width = OT_AUDIO_BIT_WIDTH_16;
+    a->work_mode = OT_AIO_MODE_I2S_MASTER;
+    a->snd_mode = OT_AUDIO_SOUND_MODE_MONO;
+    a->frame_num = cfg->frame_depth > 0 && cfg->frame_depth <= 50 ? (td_u32)cfg->frame_depth : 30u;
+    a->point_num_per_frame = (td_u32)spf;
+    a->chn_cnt = 1;
+    a->clk_share = 1;
+    a->i2s_type = OT_AIO_I2STYPE_INNERCODEC;
+    return RSS_OK;
+}
+
+static int his_audio_init(void *vctx, const rss_audio_config_t *cfg)
+{
+    ot_aio_attr a;
+    int ret;
+
+    (void)vctx;
+    if (!cfg)
+        return RSS_ERR_INVAL;
+    if (ai_on)
+        return RSS_OK;
+    if ((ret = audio_common(cfg, &a)) != RSS_OK)
+        return ret;
+    {
+        unsigned off = 0, on = 1, mix = OT_ACODEC_MIXER_IN0;
+
+        acodec_ioctl(OT_ACODEC_SET_MIXER_MIC, &mix, "mixer mic");
+        acodec_ioctl(OT_ACODEC_ENABLE_BOOSTL, &on, "boost");
+        acodec_ioctl(OT_ACODEC_SET_MICL_MUTE, &off, "mic mute");
+    }
+    MPI_CHECK(p_ss_mpi_ai_set_pub_attr(0, &a));
+    MPI_CHECK(p_ss_mpi_ai_enable(0));
+    if (p_ss_mpi_ai_enable_chn(0, 0) != TD_SUCCESS) {
+        p_ss_mpi_ai_disable(0);
+        return RSS_ERR_IO;
+    }
+    ai_on = true;
+    return RSS_OK;
+}
+
+static int his_audio_deinit(void *vctx)
+{
+    (void)vctx;
+    if (!ai_on)
+        return RSS_OK;
+    p_ss_mpi_ai_disable_chn(0, 0);
+    p_ss_mpi_ai_disable(0);
+    ai_on = false;
+    return RSS_OK;
+}
+
+/* rad's AI volume: -30..120, 60 = unity. The codec input volume is 0..0x7f. */
+static int his_audio_set_volume(void *vctx, int dev, int chn, int vol)
+{
+    unsigned v;
+
+    (void)vctx;
+    (void)dev;
+    (void)chn;
+    ai_vol = vol < -30 ? -30 : vol > 120 ? 120 : vol;
+    v = (unsigned)((ai_vol + 30) * 0x7f / 150);
+    acodec_ioctl(OT_ACODEC_SET_INPUT_VOLUME, &v, "input volume");
+    return RSS_OK;
+}
+
+static int his_audio_get_volume(void *vctx, int dev, int chn, int *vol)
+{
+    (void)vctx;
+    (void)dev;
+    (void)chn;
+    if (!vol)
+        return RSS_ERR_INVAL;
+    *vol = ai_vol;
+    return RSS_OK;
+}
+
+static int his_audio_set_gain(void *vctx, int dev, int chn, int gain)
+{
+    unsigned g = gain < 0 ? 0 : gain > 31 ? 31 : (unsigned)gain;
+
+    (void)vctx;
+    (void)dev;
+    (void)chn;
+    acodec_ioctl(OT_ACODEC_SET_GAIN_MICL, &g, "mic gain");
+    return RSS_OK;
+}
+
+static int his_audio_read_frame(void *vctx, int dev, int chn, rss_audio_frame_t *frame, bool block)
+{
+    td_s32 r;
+
+    (void)vctx;
+    (void)dev;
+    (void)chn;
+    if (!ai_on || !frame)
+        return RSS_ERR_INVAL;
+    memset(&ai_fr, 0, sizeof(ai_fr));
+    memset(&ai_aec, 0, sizeof(ai_aec));
+    r = p_ss_mpi_ai_get_frame(0, 0, &ai_fr, &ai_aec, block ? 1000 : 0);
+    if (r != TD_SUCCESS)
+        return RSS_ERR_TIMEOUT;
+    frame->data = (const int16_t *)ai_fr.virt_addr[0];
+    frame->length = ai_fr.len;
+    frame->timestamp = (int64_t)ai_fr.time_stamp;
+    frame->seq = ai_fr.seq;
+    frame->_priv = &ai_fr;
+    return RSS_OK;
+}
+
+static int his_audio_release_frame(void *vctx, int dev, int chn, rss_audio_frame_t *frame)
+{
+    (void)vctx;
+    (void)dev;
+    (void)chn;
+    (void)frame;
+    if (!ai_on)
+        return RSS_ERR_INVAL;
+    p_ss_mpi_ai_release_frame(0, 0, &ai_fr, &ai_aec);
+    return RSS_OK;
+}
+
+/* rad's AO volume: 0..100. The DAC volume is 0x7e (quiet) .. 0 (loud), 0x7f mutes. */
+static void ao_apply_volume(void)
+{
+    ot_acodec_volume_ctrl vc = {.volume_ctrl = (td_u32)((100 - ao_vol) * 0x7e / 100),
+                                .volume_ctrl_mute = ao_vol <= 0};
+
+    acodec_ioctl(OT_ACODEC_SET_DACL_VOLUME, &vc, "dacl volume");
+    acodec_ioctl(OT_ACODEC_SET_DACR_VOLUME, &vc, "dacr volume");
+}
+
+static int his_ao_init(void *vctx, const rss_audio_config_t *cfg)
+{
+    ot_aio_attr a;
+    int ret;
+
+    (void)vctx;
+    if (!cfg)
+        return RSS_ERR_INVAL;
+    if (ao_on)
+        return RSS_OK;
+    if ((ret = audio_common(cfg, &a)) != RSS_OK)
+        return ret;
+    MPI_CHECK(p_ss_mpi_ao_set_pub_attr(0, &a));
+    MPI_CHECK(p_ss_mpi_ao_enable(0));
+    if (p_ss_mpi_ao_enable_chn(0, 0) != TD_SUCCESS) {
+        p_ss_mpi_ao_disable(0);
+        return RSS_ERR_IO;
+    }
+    p_ss_mpi_ao_set_mute(0, TD_FALSE, NULL);
+    {
+        unsigned off = 0;
+
+        acodec_ioctl(OT_ACODEC_SET_PD_DACL, &off, "dacl power");
+        acodec_ioctl(OT_ACODEC_SET_DACL_MUTE, &off, "dacl mute");
+    }
+    ao_apply_volume();
+    spk_amp(true);
+    ao_on = true;
+    return RSS_OK;
+}
+
+static int his_ao_deinit(void *vctx)
+{
+    (void)vctx;
+    if (!ao_on)
+        return RSS_OK;
+    spk_amp(false);
+    p_ss_mpi_ao_disable_chn(0, 0);
+    p_ss_mpi_ao_disable(0);
+    ao_on = false;
+    return RSS_OK;
+}
+
+static int his_ao_set_volume(void *vctx, int vol)
+{
+    (void)vctx;
+    ao_vol = vol < 0 ? 0 : vol > 100 ? 100 : vol;
+    ao_apply_volume();
+    return RSS_OK;
+}
+
+static int his_ao_get_volume(void *vctx, int *vol)
+{
+    (void)vctx;
+    if (!vol)
+        return RSS_ERR_INVAL;
+    *vol = ao_vol;
+    return RSS_OK;
+}
+
+static int his_ao_set_gain(void *vctx, int gain)
+{
+    (void)vctx;
+    (void)gain;
+    return RSS_OK; /* the inner codec has one output volume, set by ao_set_volume */
+}
+
+static int his_ao_send_frame(void *vctx, const int16_t *data, uint32_t len, bool block)
+{
+    ot_audio_frame fr;
+
+    (void)vctx;
+    if (!ao_on || !data)
+        return RSS_ERR_INVAL;
+    memset(&fr, 0, sizeof(fr));
+    fr.bit_width = OT_AUDIO_BIT_WIDTH_16;
+    fr.snd_mode = OT_AUDIO_SOUND_MODE_MONO;
+    fr.virt_addr[0] = (td_u8 *)data;
+    fr.len = len;
+    return p_ss_mpi_ao_send_frame(0, 0, &fr, block ? 1000 : 0) == TD_SUCCESS ? RSS_OK : RSS_ERR_IO;
+}
+
+static int his_ao_clear_buf(void *vctx)
+{
+    (void)vctx;
+    if (!ao_on)
+        return RSS_ERR_INVAL;
+    p_ss_mpi_ao_clr_chn_buf(0, 0);
+    return RSS_OK;
+}
+
+static int his_ao_set_mute(void *vctx, int mute)
+{
+    (void)vctx;
+    if (!ao_on)
+        return RSS_ERR_INVAL;
+    MPI_CHECK(p_ss_mpi_ao_set_mute(0, mute ? TD_TRUE : TD_FALSE, NULL));
+    return RSS_OK;
+}
+
 static int his_enc_set_jpeg_qp(void *vctx, int chn, int qp)
 {
     his_chn_t *c = get_chn(vctx, chn);
@@ -1914,6 +2307,21 @@ static const rss_hal_ops_t his_ops = {
     .ivs_set_param = his_ivs_set_param,
     .ivs_create_move_interface = his_ivs_create_move,
     .ivs_destroy_move_interface = his_ivs_destroy_move,
+    .audio_init = his_audio_init,
+    .audio_deinit = his_audio_deinit,
+    .audio_set_volume = his_audio_set_volume,
+    .audio_get_volume = his_audio_get_volume,
+    .audio_set_gain = his_audio_set_gain,
+    .audio_read_frame = his_audio_read_frame,
+    .audio_release_frame = his_audio_release_frame,
+    .ao_init = his_ao_init,
+    .ao_deinit = his_ao_deinit,
+    .ao_set_volume = his_ao_set_volume,
+    .ao_get_volume = his_ao_get_volume,
+    .ao_set_gain = his_ao_set_gain,
+    .ao_send_frame = his_ao_send_frame,
+    .ao_clear_buf = his_ao_clear_buf,
+    .ao_set_mute = his_ao_set_mute,
     .enc_set_jpeg_qp = his_enc_set_jpeg_qp,
     .enc_get_jpeg_qp = his_enc_get_jpeg_qp,
     .isp_set_hflip = his_isp_set_hflip,
@@ -1945,6 +2353,7 @@ rss_hal_ctx_t *rss_hal_create_backend(const char *backend)
     ctx->caps.has_jpeg = true;
     ctx->caps.has_osd = true;
     ctx->caps.has_ivs = true;
+    ctx->caps.has_audio_process_lib = false;
     ctx->caps.max_osd_groups = HIS_MAX_CHN;
     ctx->caps.max_osd_regions = HIS_MAX_OSD;
     ctx->caps.has_jpeg_qp = true;
