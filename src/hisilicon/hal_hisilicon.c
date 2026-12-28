@@ -103,6 +103,7 @@ void rss_hal_set_log_func(rss_hal_log_func_t func)
     X(ss_mpi_vi_enable_dev, td_s32, (ot_vi_dev))                                                   \
     X(ss_mpi_vi_disable_dev, td_s32, (ot_vi_dev))                                                  \
     X(ss_mpi_vi_bind, td_s32, (ot_vi_dev, ot_vi_pipe))                                             \
+    X(ss_mpi_vi_set_wdr_fusion_grp_attr, td_s32, (ot_vi_grp, const ot_vi_wdr_fusion_grp_attr *))   \
     X(ss_mpi_vi_unbind, td_s32, (ot_vi_dev, ot_vi_pipe))                                           \
     X(ss_mpi_vi_create_pipe, td_s32, (ot_vi_pipe, const ot_vi_pipe_attr *))                        \
     X(ss_mpi_vi_destroy_pipe, td_s32, (ot_vi_pipe))                                                \
@@ -165,7 +166,10 @@ static int mpi_load(void)
     if (mpi_loaded)
         return RSS_OK;
     for (size_t i = 0; i < sizeof(mpi_libs) / sizeof(mpi_libs[0]); i++) {
-        if (!dlopen(mpi_libs[i], RTLD_NOW | RTLD_GLOBAL)) {
+        /* RTLD_LAZY: libot_mpi_isp and the algorithm libraries need each
+         * other, so no order works with RTLD_NOW; musl defers the symbols it
+         * cannot bind yet until a later RTLD_GLOBAL library provides them. */
+        if (!dlopen(mpi_libs[i], RTLD_LAZY | RTLD_GLOBAL)) {
             LOG_ERR("dlopen %s: %s", mpi_libs[i], dlerror());
             return RSS_ERR_IO;
         }
@@ -447,6 +451,17 @@ static int vi_start(rss_hal_ctx_t *ctx)
     MPI_CHECK(p_ss_mpi_vi_enable_dev(0));
     ctx->vi_dev_up = true;
     MPI_CHECK(p_ss_mpi_vi_bind(0, HIS_PIPE));
+
+    /* The ISP reads the pipe's WDR mode from its fusion group: without one,
+     * ss_mpi_isp_mem_init fails ("get HDR attr failed", 0xa010800b). */
+    ot_vi_wdr_fusion_grp_attr fus;
+    memset(&fus, 0, sizeof(fus));
+    fus.wdr_mode = OT_WDR_MODE_NONE;
+    fus.cache_line = s->height;
+    fus.pipe_id[0] = HIS_PIPE;
+    for (unsigned i = 1; i < OT_VI_MAX_WDR_FRAME_NUM; i++)
+        fus.pipe_id[i] = -1;
+    MPI_CHECK(p_ss_mpi_vi_set_wdr_fusion_grp_attr(0, &fus));
 
     memset(&pipe, 0, sizeof(pipe));
     pipe.pipe_bypass_mode = OT_VI_PIPE_BYPASS_NONE;
