@@ -146,11 +146,17 @@ void rss_hal_set_log_func(rss_hal_log_func_t func)
 MPI_FUNCS(X)
 #undef X
 
-/* Load order matters: the sensor driver and the ISP libraries resolve their
- * ISP/AE/AWB hooks from the global scope. */
+/*
+ * Load order matters: the vendor libraries name only libc in DT_NEEDED and take
+ * each other's symbols from the global scope (the stock app links them into
+ * one image). Providers go first: securec and the ISP algorithm libraries,
+ * then the MPI, then the ISP, whose AE/AWB parts need the ISP.
+ */
 static const char *const mpi_libs[] = {
-    "libsecurec.so",     "libot_osal.so",     "libss_mpi.so",     "libss_mpi_sysbind.so",
-    "libot_mpi_isp.so",  "libss_mpi_isp.so",  "libss_mpi_ae.so",  "libss_mpi_awb.so",
+    "libsecurec.so",    "libacs.so",           "libbnr.so",         "libcalcflicker.so",
+    "libdehaze.so",     "libdrc.so",           "libextend_stats.so", "libir_auto.so",
+    "libldci.so",       "libss_mpi.so",        "libss_mpi_sysmem.so", "libss_mpi_sysbind.so",
+    "libot_mpi_isp.so", "libss_mpi_isp.so",    "libss_mpi_ae.so",   "libss_mpi_awb.so",
 };
 
 static bool mpi_loaded;
