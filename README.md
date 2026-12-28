@@ -20,7 +20,7 @@ RIC) can target 10 Ingenic SoCs and the Novatek NA51055 from a single codebase.
 | T40 | IMPVI | XBurst2, multi-sensor |
 | T41 | IMPVI | XBurst2, multi-sensor |
 | NA51055 | Novatek HDAL | ARM Cortex-A9 (NT98529), one backend in `src/hal_novatek.c` |
-| HI3516CV6XX | HiSilicon MPP | ARM Cortex-A7 (Hi3516CV610), one backend in `src/hisilicon/hal_hisilicon.c`; H.264/H.265 only, no OSD, IVS or IR-cut yet |
+| HI3516CV6XX | HiSilicon MPP | ARM Cortex-A7 (Hi3516CV610), one backend in `src/hisilicon/hal_hisilicon.c`; H.264/H.265, JPEG, OSD, motion (software), audio; no IR-cut or ISP tuning yet |
 
 SDK generation differences (encoder struct layout, RC mode enums, ISP function
 signatures, ring buffer semantics) are handled internally via compile-time
