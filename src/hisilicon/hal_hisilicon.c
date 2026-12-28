@@ -165,11 +165,16 @@ static int mpi_load(void)
 {
     if (mpi_loaded)
         return RSS_OK;
+    /*
+     * libot_mpi_isp and the ISP algorithm libraries need each other, so no
+     * one-by-one order binds with musl. libss_mpp_all.so (Thingino's
+     * hisilicon-mpp-libs) names them all in DT_NEEDED: one dlopen of it loads
+     * the set and binds it together. The loop below then only finds them.
+     */
+    if (!dlopen("libss_mpp_all.so", RTLD_NOW | RTLD_GLOBAL))
+        LOG_WARN("dlopen libss_mpp_all.so: %s", dlerror());
     for (size_t i = 0; i < sizeof(mpi_libs) / sizeof(mpi_libs[0]); i++) {
-        /* RTLD_LAZY: libot_mpi_isp and the algorithm libraries need each
-         * other, so no order works with RTLD_NOW; musl defers the symbols it
-         * cannot bind yet until a later RTLD_GLOBAL library provides them. */
-        if (!dlopen(mpi_libs[i], RTLD_LAZY | RTLD_GLOBAL)) {
+        if (!dlopen(mpi_libs[i], RTLD_NOW | RTLD_GLOBAL)) {
             LOG_ERR("dlopen %s: %s", mpi_libs[i], dlerror());
             return RSS_ERR_IO;
         }
@@ -476,9 +481,8 @@ static int vi_start(rss_hal_ctx_t *ctx)
     MPI_CHECK(p_ss_mpi_vi_start_pipe(HIS_PIPE));
     ctx->vi_pipe_up = true;
 
-    if (isp_start(ctx) != RSS_OK)
-        return RSS_ERR_IO;
-
+    /* The ISP takes its HDR attribute (dynamic range) from VI chn 0, so the
+     * channel is set up before ss_mpi_isp_mem_init. */
     memset(&chn, 0, sizeof(chn));
     chn.size.width = s->width;
     chn.size.height = s->height;
@@ -492,6 +496,9 @@ static int vi_start(rss_hal_ctx_t *ctx)
     MPI_CHECK(p_ss_mpi_vi_set_chn_attr(HIS_PIPE, 0, &chn));
     MPI_CHECK(p_ss_mpi_vi_enable_chn(HIS_PIPE, 0));
     ctx->vi_chn_up = true;
+
+    if (isp_start(ctx) != RSS_OK)
+        return RSS_ERR_IO;
     return RSS_OK;
 }
 
@@ -588,8 +595,8 @@ static void his_teardown(rss_hal_ctx_t *ctx)
         ctx->vi_pipe_up = false;
     }
     if (ctx->vi_dev_up) {
+        p_ss_mpi_vi_unbind(0, HIS_PIPE); /* a bound dev cannot be disabled */
         p_ss_mpi_vi_disable_dev(0);
-        p_ss_mpi_vi_unbind(0, HIS_PIPE);
         ctx->vi_dev_up = false;
     }
     if (ctx->sns_up) {
