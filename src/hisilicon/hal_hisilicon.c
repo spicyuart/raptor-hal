@@ -95,6 +95,7 @@ void rss_hal_set_log_func(rss_hal_log_func_t func)
 #define MPI_FUNCS(X)                                                                               \
     X(ss_mpi_sys_init, td_s32, (td_void))                                                          \
     X(ss_mpi_sys_exit, td_s32, (td_void))                                                          \
+    X(ss_mpi_sys_set_vi_vpss_mode, td_s32, (const ot_vi_vpss_mode *))                              \
     X(ss_mpi_sys_get_cur_pts, td_s32, (td_u64 *))                                                  \
     X(ss_mpi_vb_set_cfg, td_s32, (const ot_vb_cfg *))                                              \
     X(ss_mpi_vb_init, td_s32, (td_void))                                                           \
@@ -543,7 +544,7 @@ static int sys_up(rss_hal_ctx_t *ctx)
     unsigned cnt = e ? (unsigned)strtoul(e, NULL, 10) : 2;
 
     memset(&vb, 0, sizeof(vb));
-    vb.max_pool_cnt = 1;
+    vb.max_pool_cnt = 2;
     /*
      * Linear NV12, 8 bit, no compression, 64 byte stride: 5529600 bytes at
      * 2560x1440, the size majestic used. Not ot_common_get_pic_buf_size():
@@ -551,6 +552,14 @@ static int sys_up(rss_hal_ctx_t *ctx)
      */
     vb.common_pool[0].blk_size = (uint64_t)((s->width + 63u) & ~63u) * s->height * 3 / 2;
     vb.common_pool[0].blk_cnt = cnt ? cnt : 2;
+    /*
+     * shortcut: a second pool of 3 blocks for the sub stream, sized for a
+     * quarter of the sensor width and height (640x360 here); a bigger sub
+     * stream takes blocks from pool 0. Size it from the stream config when
+     * the config reaches init.
+     */
+    vb.common_pool[1].blk_size = (uint64_t)((s->width / 4 + 63u) & ~63u) * (s->height / 4) * 3 / 2;
+    vb.common_pool[1].blk_cnt = 3;
 
     /* A left-over session (crashed daemon) holds the pools; ignore the result. */
     p_ss_mpi_sys_exit();
@@ -560,6 +569,15 @@ static int sys_up(rss_hal_ctx_t *ctx)
     ctx->vb_up = true;
     MPI_CHECK(p_ss_mpi_sys_init());
     ctx->sys_up = true;
+
+    /* VI and VPSS online: no raw or VI chn frames in DDR. Offline, the VI
+     * pipe and chn 0 took the 2 big blocks and starved VPSS (prepare vb
+     * failed, get vb fail). */
+    ot_vi_vpss_mode vm;
+    memset(&vm, 0, sizeof(vm));
+    for (unsigned i = 0; i < OT_VI_MAX_PIPE_NUM; i++)
+        vm.mode[i] = OT_VI_ONLINE_VPSS_ONLINE;
+    MPI_CHECK(p_ss_mpi_sys_set_vi_vpss_mode(&vm));
     LOG_INFO("MPP up: VB %u x %llu bytes", vb.common_pool[0].blk_cnt,
              (unsigned long long)vb.common_pool[0].blk_size);
     return RSS_OK;
