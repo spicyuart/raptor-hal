@@ -295,6 +295,7 @@ struct rss_hal_ctx {
     struct his_osd {
         bool used, attached, show;
         int w, h, x, y, layer, grp;
+        int jchn; /* JPEG VENC channel it is also attached to, plus 1 (0: none) */
         uint32_t fg_alpha, bg_alpha;
     } osd[HIS_MAX_OSD];
     struct his_md *md;
@@ -710,6 +711,8 @@ fail:
     return ret;
 }
 
+static void osd_jpeg_detach(rss_hal_ctx_t *ctx, int jchn);
+
 static int his_deinit(void *vctx)
 {
     rss_hal_ctx_t *ctx = vctx;
@@ -722,6 +725,8 @@ static int his_deinit(void *vctx)
             ot_mpp_chn s = {.mod_id = OT_ID_VPSS, .dev_id = HIS_VPSS_GRP,
                             .chn_id = ctx->chn[i].jpeg ? ctx->chn[i].vsrc : i};
             ot_mpp_chn d = {.mod_id = OT_ID_VENC, .dev_id = 0, .chn_id = i};
+            if (ctx->chn[i].jpeg)
+                osd_jpeg_detach(ctx, i);
             p_ss_mpi_sys_unbind(&s, &d);
             p_ss_mpi_venc_destroy_chn(i);
             if (!ctx->chn[i].jpeg)
@@ -813,6 +818,44 @@ static void fill_rc(ot_venc_chn_attr *a, ot_payload_type pt, rss_rc_mode_t mode,
     }
 }
 
+static void osd_chn_attr(const struct his_osd *o, ot_rgn_chn_attr *ca);
+
+/*
+ * A JPEG channel takes the OSD regions of the video stream it copies, so the
+ * snapshot has the same text burned in. The regions are shared with the video
+ * channel (one RGN handle, two attachments): a new bitmap shows on both. Called
+ * with ctx->lock held.
+ */
+static void osd_jpeg_attach(rss_hal_ctx_t *ctx, int jchn, int vsrc)
+{
+    ot_mpp_chn chn = {.mod_id = OT_ID_VENC, .dev_id = 0, .chn_id = jchn};
+
+    for (int h = 0; h < HIS_MAX_OSD; h++) {
+        struct his_osd *o = &ctx->osd[h];
+        ot_rgn_chn_attr ca;
+
+        if (!o->used || !o->attached || o->grp != vsrc || o->jchn)
+            continue;
+        osd_chn_attr(o, &ca);
+        if (p_ss_mpi_rgn_attach_to_chn(h, &chn, &ca) == TD_SUCCESS)
+            o->jchn = jchn + 1;
+        else
+            LOG_WARN("jpeg chn %d: osd region %d not attached", jchn, h);
+    }
+}
+
+static void osd_jpeg_detach(rss_hal_ctx_t *ctx, int jchn)
+{
+    ot_mpp_chn chn = {.mod_id = OT_ID_VENC, .dev_id = 0, .chn_id = jchn};
+
+    for (int h = 0; h < HIS_MAX_OSD; h++) {
+        if (ctx->osd[h].used && ctx->osd[h].jchn == jchn + 1) {
+            p_ss_mpi_rgn_detach_from_chn(h, &chn);
+            ctx->osd[h].jchn = 0;
+        }
+    }
+}
+
 /*
  * JPEG snapshots: a JPEG VENC channel bound to the VPSS channel of the video
  * stream that has the same size. rvd starts it on demand and stops it after the
@@ -875,6 +918,7 @@ static int his_jpeg_create(rss_hal_ctx_t *ctx, int chn, const rss_video_config_t
         ret = RSS_ERR_NOMEM;
         goto out;
     }
+    osd_jpeg_attach(ctx, chn, vsrc);
     c->cfg = *cfg;
     c->jpeg = true;
     c->vsrc = vsrc;
@@ -1039,8 +1083,10 @@ static int his_enc_destroy_channel(void *vctx, int chn)
     if (!c || !c->open)
         return RSS_ERR_INVAL;
     pthread_mutex_lock(&ctx->lock);
-    if (c->jpeg)
+    if (c->jpeg) {
         src.chn_id = c->vsrc;
+        osd_jpeg_detach(ctx, chn);
+    }
     if (c->started)
         p_ss_mpi_venc_stop_chn(chn);
     p_ss_mpi_sys_unbind(&src, &dst);
@@ -1410,6 +1456,11 @@ static int his_osd_destroy_region(void *vctx, int handle)
     if (!o)
         return RSS_ERR_INVAL;
     pthread_mutex_lock(&ctx->lock);
+    if (o->jchn) {
+        ot_mpp_chn jc = {.mod_id = OT_ID_VENC, .dev_id = 0, .chn_id = o->jchn - 1};
+
+        p_ss_mpi_rgn_detach_from_chn(handle, &jc);
+    }
     if (o->attached) {
         ot_mpp_chn chn = {.mod_id = OT_ID_VENC, .dev_id = 0, .chn_id = o->grp};
 
