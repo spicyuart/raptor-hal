@@ -810,12 +810,9 @@ static int his_enc_create_channel(void *vctx, int chn, const rss_video_config_t 
     ea.venc_attr.max_pic_height = cfg->height;
     ea.venc_attr.pic_width = cfg->width;
     ea.venc_attr.pic_height = cfg->height;
-    /*
-     * shortcut: stream buffer is a quarter of a raw frame (1.8 MB at
-     * 2560x1440), enough for CBR up to ~8 Mbps; the MMZ is small. Raise it for
-     * higher rates.
-     */
-    ea.venc_attr.buf_size = (cfg->width * cfg->height / 2 + 63) & ~63u;
+    /* The smallest stream buffer h265e/h264e accept: half the YUV420 frame,
+     * w*h*3/4 (2.7 MB at 2560x1440). The MMZ is small. */
+    ea.venc_attr.buf_size = (cfg->width * cfg->height * 3 / 4 + 63) & ~63u;
     ea.venc_attr.profile = cfg->codec == RSS_CODEC_H264 ? (cfg->profile < 0 ? 1 : (uint32_t)cfg->profile) : 0;
     ea.venc_attr.is_by_frame = TD_TRUE;
     if (pt == OT_PT_H265) {
