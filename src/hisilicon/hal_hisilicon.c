@@ -2310,36 +2310,15 @@ static void spk_load(rss_hal_ctx_t *ctx)
         ctx->au.spk_active_low = !atoi(l);
 }
 
+/* src/hal_gpio.c: plain sysfs GPIO, shared with Infinity6C */
+int hal_gpio_set(void *ctx, int pin, int value);
+
 static void spk_amp(rss_hal_ctx_t *ctx, bool on)
 {
     int pin = ctx->au.spk_gpio;
-    char path[64];
-    FILE *f;
 
-    if (pin < 0)
-        return;
-    snprintf(path, sizeof(path), "/sys/class/gpio/gpio%d/value", pin);
-    if (access(path, F_OK) != 0) {
-        f = fopen("/sys/class/gpio/export", "w");
-        if (f) {
-            fprintf(f, "%d", pin);
-            fclose(f);
-        }
-        snprintf(path, sizeof(path), "/sys/class/gpio/gpio%d/direction", pin);
-        f = fopen(path, "w");
-        if (f) {
-            fputs("out", f);
-            fclose(f);
-        }
-        snprintf(path, sizeof(path), "/sys/class/gpio/gpio%d/value", pin);
-    }
-    f = fopen(path, "w");
-    if (!f) {
-        HAL_LOG_WARN("speaker amp gpio %d: %s", pin, strerror(errno));
-        return;
-    }
-    fprintf(f, "%d", on != ctx->au.spk_active_low);
-    fclose(f);
+    if (pin >= 0)
+        hal_gpio_set(NULL, pin, on != ctx->au.spk_active_low);
 }
 
 /* 8000 and 16000 Hz are the rates with a valid default frame size (rate / 50 points). */

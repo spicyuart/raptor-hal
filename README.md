@@ -69,9 +69,6 @@ The HiSilicon backend reads these when it runs, on the camera.
 | `RSS_HISI_REF_SHARE` | 1 | 0 turns off the shared encoder reconstruction buffers |
 | `RSS_HISI_SENSOR_DIR` | `/usr/lib/sensors` | directory with `libsns_<sensor>.so` |
 
-Not done yet: IR-cut, ISP tuning, privacy mask (`RSS_OSD_COVER`), `ao_flush_buf`
-and `ao_soft_mute`. Those ops answer `RSS_ERR_NOTSUP`.
-
 ## API Overview
 
 The public API is a single header: `include/raptor_hal.h`. All Ingenic SDK types
