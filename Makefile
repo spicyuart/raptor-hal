@@ -1,4 +1,4 @@
-# Raptor HAL - Hardware Abstraction Layer for Ingenic, Novatek and SigmaStar SoCs
+# Raptor HAL - Hardware Abstraction Layer for Ingenic, Novatek, SigmaStar and HiSilicon SoCs
 #
 # Usage:
 #   make PLATFORM=T31 CROSS_COMPILE=mipsel-linux-

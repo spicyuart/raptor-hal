@@ -10,18 +10,18 @@
  *
  * The vendor libraries (libss_mpi*.so, libot_mpi_isp.so) are reached through
  * dlopen: nothing from the vendor is needed to build, only the MPI headers
- * (HISILICON_HEADERS, see the Makefile). They are musl, soft-float ELF, so a
+ * (HISILICON_SDK, see the Makefile). They are musl, soft-float ELF, so a
  * process using this backend must run on a musl softfp userland.
  *
- * Sequence and values are the ones that streamed H.265 2560x1440 on the
- * Ruision HQ-X06 under OpenIPC's majestic (rui_cam stage7/stage8): module set
- * with open_pm_stub, two VB blocks (three fail with ERR_VENC_NO_MEM in a 28 MB
- * MMZ), MIPI lanes 0|2, RAW10 BGGR, 24 MHz MCLK, i2c bus 0.
+ * Sequence and values are the ones that streamed H.265 2560x1440 on a Ruision
+ * HQ-X06 under OpenIPC's majestic. Board data (the speaker amp gpio) comes from
+ * /etc/hisi-board.conf; the other settings are in the README.
  *
  * Done: H.264/H.265, JPEG snapshots, flip (VPSS), OSD (RGN on VENC), motion
- * (software luma diff), audio in/out (inner codec).
- * Not done yet (TODO): IR-cut, ISP tuning ops, multi-sensor, WDR. Their ops are
- * left NULL and answer RSS_ERR_NOTSUP.
+ * (software luma diff), audio in/out (inner codec), mic mute.
+ * Not done yet (TODO): IR-cut, ISP tuning ops, privacy mask (RSS_OSD_COVER),
+ * ao_flush_buf, ao_soft_mute, multi-sensor, WDR. Their ops are left NULL or
+ * answer RSS_ERR_NOTSUP.
  *
  * Copyright (C) 2026 Thingino Project
  * SPDX-License-Identifier: MIT
@@ -32,14 +32,15 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
-#include <sys/select.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -62,14 +63,19 @@
 #include "raptor_hal.h"
 
 #define HIS_PLATFORM_NAME "HI3516CV6XX"
-#define HIS_VID_CHN 2 /* VPSS channels the CV610 can feed VENC from */
+#define HIS_VI_DEV 0
+#define HIS_VID_CHN 2 /* video channels: two VPSS channels are enough for main and sub stream */
 #define HIS_MAX_CHN 4 /* encoder channels: 2 video, then up to 2 JPEG snapshot channels */
 #define HIS_PIPE 0
 #define HIS_VPSS_GRP 0
 #define HIS_MAX_PACKS 64
-#define HIS_MAX_OSD 16 /* regions in all (8 at most on one VENC channel) */
+/* Reference frame compression in percent: 70 is the SDK minimum, and the lowest
+ * MMZ use (3.8 MB per recon buffer at 2560x1440). */
+#define HIS_REF_RATIO 70
+#define HIS_MAX_OSD 16 /* regions in all, a board choice, not a limit of the SDK */
 #define HIS_MIPI_DEV "/dev/ot_mipi_rx"
 #define HIS_SNS_DIR "/usr/lib/sensors"
+#define HIS_BOARD_CONF "/etc/hisi-board.conf"
 
 /* ── log ── */
 
@@ -144,14 +150,17 @@ void rss_hal_set_log_func(rss_hal_log_func_t func)
     X(ss_mpi_venc_set_jpeg_param, td_s32, (ot_venc_chn, const ot_venc_jpeg_param *))               \
     X(ss_mpi_venc_get_chn_param, td_s32, (ot_venc_chn, ot_venc_chn_param *))                       \
     X(ss_mpi_venc_set_chn_param, td_s32, (ot_venc_chn, const ot_venc_chn_param *))                 \
-    X(ss_mpi_vpss_get_chn_frame, td_s32, (ot_vpss_grp, ot_vpss_chn, ot_video_frame_info *, td_s32)) \
-    X(ss_mpi_vpss_release_chn_frame, td_s32, (ot_vpss_grp, ot_vpss_chn, const ot_video_frame_info *)) \
+    X(ss_mpi_vpss_get_chn_frame, td_s32,                                                           \
+      (ot_vpss_grp, ot_vpss_chn, ot_video_frame_info *, td_s32))                                   \
+    X(ss_mpi_vpss_release_chn_frame, td_s32,                                                       \
+      (ot_vpss_grp, ot_vpss_chn, const ot_video_frame_info *))                                     \
     X(ss_mpi_sys_mmap_cached, td_void *, (td_phys_addr_t, td_u32))                                 \
     X(ss_mpi_sys_munmap, td_s32, (const td_void *, td_u32))                                        \
     X(ss_mpi_sys_flush_cache, td_s32, (td_phys_addr_t, td_void *, td_u32))                         \
     X(ss_mpi_rgn_create, td_s32, (ot_rgn_handle, const ot_rgn_attr *))                             \
     X(ss_mpi_rgn_destroy, td_s32, (ot_rgn_handle))                                                 \
-    X(ss_mpi_rgn_attach_to_chn, td_s32, (ot_rgn_handle, const ot_mpp_chn *, const ot_rgn_chn_attr *)) \
+    X(ss_mpi_rgn_attach_to_chn, td_s32,                                                            \
+      (ot_rgn_handle, const ot_mpp_chn *, const ot_rgn_chn_attr *))                                \
     X(ss_mpi_rgn_detach_from_chn, td_s32, (ot_rgn_handle, const ot_mpp_chn *))                     \
     X(ss_mpi_rgn_set_bmp, td_s32, (ot_rgn_handle, const ot_bmp *))                                 \
     X(ss_mpi_rgn_set_chn_display_attr, td_s32,                                                     \
@@ -172,20 +181,17 @@ void rss_hal_set_log_func(rss_hal_log_func_t func)
 MPI_FUNCS(X)
 #undef X
 
-/*
- * Load order matters: the vendor libraries name only libc in DT_NEEDED and take
- * each other's symbols from the global scope (the stock app links them into
- * one image). Providers go first: securec and the ISP algorithm libraries,
- * then the MPI, then the ISP, whose AE/AWB parts need the ISP.
- */
-static const char *const mpi_libs[] = {
-    "libsecurec.so",    "libacs.so",           "libbnr.so",         "libcalcflicker.so",
-    "libdehaze.so",     "libdrc.so",           "libextend_stats.so", "libir_auto.so",
-    "libldci.so",       "libss_mpi.so",        "libss_mpi_sysmem.so", "libss_mpi_sysbind.so",
-    "libot_mpi_isp.so", "libss_mpi_isp.so",    "libss_mpi_ae.so",   "libss_mpi_awb.so",
-};
-
 static bool mpi_loaded;
+
+/* Look one vendor symbol up in the global scope. */
+static void *resolve(const char *name)
+{
+    void *sym = dlsym(RTLD_DEFAULT, name);
+
+    if (!sym)
+        LOG_ERR("missing vendor symbol %s", name);
+    return sym;
+}
 
 static int mpi_load(void)
 {
@@ -195,23 +201,17 @@ static int mpi_load(void)
      * libot_mpi_isp and the ISP algorithm libraries need each other, so no
      * one-by-one order binds with musl. libss_mpp_all.so (Thingino's
      * hisilicon-mpp-libs) names them all in DT_NEEDED: one dlopen of it loads
-     * the set and binds it together. The loop below then only finds them.
+     * the set and binds it together, with the symbols in the global scope.
      */
-    if (!dlopen("libss_mpp_all.so", RTLD_NOW | RTLD_GLOBAL))
-        LOG_WARN("dlopen libss_mpp_all.so: %s", dlerror());
-    for (size_t i = 0; i < sizeof(mpi_libs) / sizeof(mpi_libs[0]); i++) {
-        if (!dlopen(mpi_libs[i], RTLD_NOW | RTLD_GLOBAL)) {
-            LOG_ERR("dlopen %s: %s", mpi_libs[i], dlerror());
-            return RSS_ERR_IO;
-        }
+    if (!dlopen("libss_mpp_all.so", RTLD_NOW | RTLD_GLOBAL)) {
+        LOG_ERR("dlopen libss_mpp_all.so: %s", dlerror());
+        return RSS_ERR_IO;
     }
 #define X(name, ret, args)                                                                         \
     do {                                                                                           \
-        *(void **)(&p_##name) = dlsym(RTLD_DEFAULT, #name);                                        \
-        if (!p_##name) {                                                                           \
-            LOG_ERR("missing vendor symbol %s", #name);                                            \
+        *(void **)(&p_##name) = resolve(#name);                                                    \
+        if (!p_##name)                                                                             \
             return RSS_ERR_IO;                                                                     \
-        }                                                                                          \
     } while (0);
     MPI_FUNCS(X)
 #undef X
@@ -224,10 +224,10 @@ static int mpi_load(void)
 /*
  * Everything a sensor needs that the sensor driver does not carry: MIPI lanes,
  * pipe geometry, Bayer order, frame rate. From the stock app's tables
- * (rui_cam/stage7_os04d10_ini.md). One row per sensor; add rows, not branches.
+ * (the sensor's vendor ini, OS04D10). One row per sensor; add rows, not branches.
  */
 typedef struct {
-    const char *name;     /* matches libsns_<name>.so and g_sns_<name>_obj */
+    const char *name; /* matches libsns_<name>.so and g_sns_<name>_obj */
     uint32_t width, height;
     uint32_t fps;
     ot_isp_bayer_format bayer;
@@ -254,7 +254,7 @@ static const his_sensor_t his_sensors[] = {
         .sns_rst_src = 0,
         .ext_num = 3,
         .ext_width = 12,
-        .ext_type = 0x2c,
+        .ext_type = 0x2c, /* from the stock ini */
     },
 };
 
@@ -264,7 +264,7 @@ typedef struct {
     bool open;
     bool started;
     bool held;
-    bool jpeg;     /* a JPEG snapshot channel, fed from VPSS channel vsrc */
+    bool jpeg; /* a JPEG snapshot channel, fed from VPSS channel vsrc */
     int vsrc;
     uint8_t *jbuf; /* the JPEG packs joined into one frame */
     uint32_t jcap;
@@ -275,6 +275,18 @@ typedef struct {
     rss_nal_unit_t nals[HIS_MAX_PACKS];
     uint32_t seq;
 } his_chn_t;
+
+/* Audio state of one backend instance, see the audio section. */
+struct his_audio {
+    pthread_mutex_t lock; /* orders enable, disable and send between rad's threads */
+    int acodec_fd;
+    int ai_vol, ao_vol;
+    bool ai_on, ao_on, sys;
+    int spk_gpio; /* speaker amp enable, -1 = none */
+    bool spk_active_low;
+    ot_audio_frame ai_fr;
+    ot_aec_frame ai_aec;
+};
 
 struct rss_hal_ctx {
     const rss_hal_ops_t *ops;
@@ -301,7 +313,8 @@ struct rss_hal_ctx {
         uint32_t fg_alpha, bg_alpha;
     } osd[HIS_MAX_OSD];
     struct his_md *md;
-    int hflip, vflip;      /* applied as VPSS chn mirror/flip: the OS04D10 sensor has no flip */
+    struct his_audio au;
+    int hflip, vflip; /* applied as VPSS chn mirror/flip: the OS04D10 sensor has no flip */
 };
 
 static int64_t his_mono_us(void)
@@ -357,7 +370,8 @@ static int mipi_start(const his_sensor_t *s)
 
     /* The driver refuses every other ioctl until the lane mode is set. */
     if (ioctl(fd, OT_MIPI_SET_HS_MODE, &hs) < 0 || ioctl(fd, OT_MIPI_ENABLE_MIPI_CLOCK, &dev) < 0 ||
-        ioctl(fd, OT_MIPI_RESET_MIPI, &dev) < 0 || ioctl(fd, OT_MIPI_ENABLE_SENSOR_CLOCK, &clk) < 0 ||
+        ioctl(fd, OT_MIPI_RESET_MIPI, &dev) < 0 ||
+        ioctl(fd, OT_MIPI_ENABLE_SENSOR_CLOCK, &clk) < 0 ||
         ioctl(fd, OT_MIPI_RESET_SENSOR, &rst) < 0 || ioctl(fd, OT_MIPI_SET_DEV_ATTR, &attr) < 0) {
         LOG_ERR("mipi_rx setup: %s", strerror(errno));
         goto out;
@@ -365,7 +379,7 @@ static int mipi_start(const his_sensor_t *s)
     if (s->ext_num) {
         memset(&ext, 0, sizeof(ext));
         ext.devno = dev;
-        ext.num = s->ext_num;
+        ext.num = s->ext_num < MAX_EXT_DATA_TYPE_NUM ? s->ext_num : MAX_EXT_DATA_TYPE_NUM;
         for (unsigned i = 0; i < s->ext_num && i < MAX_EXT_DATA_TYPE_NUM; i++) {
             ext.ext_data_bit_width[i] = s->ext_width;
             ext.ext_data_type[i] = s->ext_type;
@@ -426,9 +440,9 @@ static int sensor_register(rss_hal_ctx_t *ctx)
 
     MPI_CHECK(ctx->sns_obj->pfn_set_bus_info(HIS_PIPE, bus));
     MPI_CHECK(ctx->sns_obj->pfn_register_callback(HIS_PIPE, &ctx->ae_lib, &ctx->awb_lib));
+    ctx->sns_up = true; /* from here teardown unregisters, whatever fails next */
     MPI_CHECK(p_ss_mpi_ae_register(HIS_PIPE, &ctx->ae_lib));
     MPI_CHECK(p_ss_mpi_awb_register(HIS_PIPE, &ctx->awb_lib));
-    ctx->sns_up = true;
     return RSS_OK;
 }
 
@@ -473,7 +487,8 @@ static int vi_start(rss_hal_ctx_t *ctx)
     memset(&dev, 0, sizeof(dev));
     dev.intf_mode = OT_VI_INTF_MODE_MIPI;
     dev.work_mode = OT_VI_WORK_MODE_MULTIPLEX_1;
-    dev.component_mask[0] = 0xFFF00000;
+    dev.component_mask[0] =
+        0xFFF00000; /* the 12 data bits of the RAW10 lanes, from the stock ini */
     dev.component_mask[1] = 0x0;
     dev.scan_mode = OT_VI_SCAN_PROGRESSIVE;
     for (unsigned i = 0; i < OT_VI_MAX_AD_CHN_NUM; i++)
@@ -490,10 +505,10 @@ static int vi_start(rss_hal_ctx_t *ctx)
     dev.in_size.width = s->width;
     dev.in_size.height = s->height;
     dev.data_rate = OT_DATA_RATE_X1;
-    MPI_CHECK(p_ss_mpi_vi_set_dev_attr(0, &dev));
-    MPI_CHECK(p_ss_mpi_vi_enable_dev(0));
+    MPI_CHECK(p_ss_mpi_vi_set_dev_attr(HIS_VI_DEV, &dev));
+    MPI_CHECK(p_ss_mpi_vi_enable_dev(HIS_VI_DEV));
     ctx->vi_dev_up = true;
-    MPI_CHECK(p_ss_mpi_vi_bind(0, HIS_PIPE));
+    MPI_CHECK(p_ss_mpi_vi_bind(HIS_VI_DEV, HIS_PIPE));
 
     /* The ISP reads the pipe's WDR mode from its fusion group: without one,
      * ss_mpi_isp_mem_init fails ("get HDR attr failed", 0xa010800b). */
@@ -598,7 +613,11 @@ static int sys_up(rss_hal_ctx_t *ctx)
     vb.common_pool[1].blk_size = (uint64_t)((s->width / 4 + 63u) & ~63u) * (s->height / 4) * 3 / 2;
     vb.common_pool[1].blk_cnt = 3;
 
-    /* A left-over session (crashed daemon) holds the pools; ignore the result. */
+    /*
+     * A left-over session (crashed daemon) holds the pools; ignore the result.
+     * rvd must be the first MPP user in the system: this exit would break any
+     * other process that already has MPP open.
+     */
     p_ss_mpi_sys_exit();
     p_ss_mpi_vb_exit();
     MPI_CHECK(p_ss_mpi_vb_set_cfg(&vb));
@@ -649,8 +668,8 @@ static void his_teardown(rss_hal_ctx_t *ctx)
         ctx->vi_pipe_up = false;
     }
     if (ctx->vi_dev_up) {
-        p_ss_mpi_vi_unbind(0, HIS_PIPE); /* a bound dev cannot be disabled */
-        p_ss_mpi_vi_disable_dev(0);
+        p_ss_mpi_vi_unbind(HIS_VI_DEV, HIS_PIPE); /* a bound dev cannot be disabled */
+        p_ss_mpi_vi_disable_dev(HIS_VI_DEV);
         ctx->vi_dev_up = false;
     }
     if (ctx->sns_up) {
@@ -675,8 +694,10 @@ static void his_teardown(rss_hal_ctx_t *ctx)
 static int his_init(void *vctx, const rss_multi_sensor_config_t *multi_cfg)
 {
     rss_hal_ctx_t *ctx = vctx;
-    const rss_sensor_config_t *sc = multi_cfg && multi_cfg->sensor_count > 0 ? &multi_cfg->sensors[0] : NULL;
+    const rss_sensor_config_t *sc =
+        multi_cfg && multi_cfg->sensor_count > 0 ? &multi_cfg->sensors[0] : NULL;
     const char *name = sc && sc->name[0] ? sc->name : "os04d10";
+    td_u64 pts = 0;
     int ret = RSS_ERR_NOENT;
 
     pthread_mutex_lock(&ctx->lock);
@@ -697,12 +718,10 @@ static int his_init(void *vctx, const rss_multi_sensor_config_t *multi_cfg)
         (ret = sensor_load(ctx)) != RSS_OK || (ret = sensor_register(ctx)) != RSS_OK ||
         (ret = mipi_start(ctx->sns)) != RSS_OK || (ret = vi_start(ctx)) != RSS_OK)
         goto fail;
-    {
-        td_u64 pts = 0;
-
-        p_ss_mpi_sys_get_cur_pts(&pts);
-        ctx->pts_offset_us = (int64_t)pts - his_mono_us();
-    }
+    /* shortcut: the offset is measured once, so it drifts if the MPP clock and
+     * CLOCK_MONOTONIC differ in rate; re-measure per start if that shows. */
+    p_ss_mpi_sys_get_cur_pts(&pts);
+    ctx->pts_offset_us = (int64_t)pts - his_mono_us();
     ctx->inited = true;
     pthread_mutex_unlock(&ctx->lock);
     return RSS_OK;
@@ -714,28 +733,57 @@ fail:
 }
 
 static void osd_jpeg_detach(rss_hal_ctx_t *ctx, int jchn);
+struct his_md;
+static void md_stop(struct his_md *md);
+
+/*
+ * Take channel i down: release a held stream (VENC refuses to destroy a channel
+ * that still has one), stop, unbind, destroy, then disable its VPSS channel.
+ * A video channel first takes down the JPEG channel bound to its VPSS channel.
+ * Called with ctx->lock held.
+ */
+static void chn_destroy_locked(rss_hal_ctx_t *ctx, int i)
+{
+    his_chn_t *c = &ctx->chn[i];
+    ot_mpp_chn src = {
+        .mod_id = OT_ID_VPSS, .dev_id = HIS_VPSS_GRP, .chn_id = c->jpeg ? c->vsrc : i};
+    ot_mpp_chn dst = {.mod_id = OT_ID_VENC, .dev_id = 0, .chn_id = i};
+    td_s32 r;
+
+    if (!c->jpeg) {
+        for (int j = HIS_VID_CHN; j < HIS_MAX_CHN; j++) {
+            if (ctx->chn[j].open && ctx->chn[j].vsrc == i)
+                chn_destroy_locked(ctx, j);
+        }
+    }
+    if (c->held && !c->jpeg) /* a JPEG frame was copied out and released already */
+        p_ss_mpi_venc_release_stream(i, &c->stream);
+    if (c->started)
+        p_ss_mpi_venc_stop_chn(i);
+    if (c->jpeg)
+        osd_jpeg_detach(ctx, i);
+    p_ss_mpi_sys_unbind(&src, &dst);
+    r = p_ss_mpi_venc_destroy_chn(i);
+    if (r != TD_SUCCESS)
+        LOG_ERR("venc destroy chn %d failed: 0x%08x", i, (unsigned)r);
+    if (!c->jpeg)
+        p_ss_mpi_vpss_disable_chn(HIS_VPSS_GRP, i);
+    free(c->jbuf);
+    memset(c, 0, sizeof(*c));
+    c->fd = -1;
+}
 
 static int his_deinit(void *vctx)
 {
     rss_hal_ctx_t *ctx = vctx;
 
     pthread_mutex_lock(&ctx->lock);
-    for (int i = 0; i < HIS_MAX_CHN; i++) {
-        if (ctx->chn[i].open) {
-            if (ctx->chn[i].started)
-                p_ss_mpi_venc_stop_chn(i);
-            ot_mpp_chn s = {.mod_id = OT_ID_VPSS, .dev_id = HIS_VPSS_GRP,
-                            .chn_id = ctx->chn[i].jpeg ? ctx->chn[i].vsrc : i};
-            ot_mpp_chn d = {.mod_id = OT_ID_VENC, .dev_id = 0, .chn_id = i};
-            if (ctx->chn[i].jpeg)
-                osd_jpeg_detach(ctx, i);
-            p_ss_mpi_sys_unbind(&s, &d);
-            p_ss_mpi_venc_destroy_chn(i);
-            if (!ctx->chn[i].jpeg)
-                p_ss_mpi_vpss_disable_chn(HIS_VPSS_GRP, i);
-            free(ctx->chn[i].jbuf);
-            memset(&ctx->chn[i], 0, sizeof(ctx->chn[i]));
-        }
+    if (ctx->md) /* the motion thread reads VPSS frames: stop it first */
+        md_stop(ctx->md);
+    /* JPEG channels (2, 3) go before the video channels they are bound to */
+    for (int i = HIS_MAX_CHN - 1; i >= 0; i--) {
+        if (ctx->chn[i].open)
+            chn_destroy_locked(ctx, i);
     }
     if (ctx->inited)
         his_teardown(ctx);
@@ -765,34 +813,45 @@ static int his_sys_get_timestamp(void *vctx, int64_t *ts)
  * when has_framesource is false), so answer OK instead of RSS_ERR_NOTSUP. */
 static int his_fs_create(void *vctx, int chn, const rss_fs_config_t *cfg)
 {
-    (void)vctx; (void)chn; (void)cfg;
+    (void)vctx;
+    (void)chn;
+    (void)cfg;
     return RSS_OK;
 }
 
 static int his_fs_chn_nop(void *vctx, int chn)
 {
-    (void)vctx; (void)chn;
+    (void)vctx;
+    (void)chn;
     return RSS_OK;
 }
 
 static int his_fs_depth_nop(void *vctx, int chn, int depth)
 {
-    (void)vctx; (void)chn; (void)depth;
+    (void)vctx;
+    (void)chn;
+    (void)depth;
     return RSS_OK;
 }
 
 /* ── encoder ── */
 
-static void fill_rc(ot_venc_chn_attr *a, ot_payload_type pt, rss_rc_mode_t mode, const rss_video_config_t *cfg,
-                    uint32_t bitrate)
+/* Frames per second of a channel config, 15 when it does not say. */
+static uint32_t cfg_fps(const rss_video_config_t *cfg)
 {
-    uint32_t fps = cfg->fps_den ? cfg->fps_num / cfg->fps_den : 15;
+    uint32_t fps = cfg->fps_den ? cfg->fps_num / cfg->fps_den : 0;
+
+    return fps ? fps : 15;
+}
+
+static void fill_rc(ot_venc_chn_attr *a, ot_payload_type pt, rss_rc_mode_t mode,
+                    const rss_video_config_t *cfg, uint32_t bitrate)
+{
+    uint32_t fps = cfg_fps(cfg);
     uint32_t gop = cfg->gop_length ? cfg->gop_length : fps * 2;
     uint32_t kbps = bitrate / 1000;
     bool h265 = pt == OT_PT_H265;
 
-    if (!fps)
-        fps = 15;
     if (kbps < 2)
         kbps = 2;
     /*
@@ -815,7 +874,9 @@ static void fill_rc(ot_venc_chn_attr *a, ot_payload_type pt, rss_rc_mode_t mode,
         a->rc_attr.h264_vbr.stats_time = 1;
         a->rc_attr.h264_vbr.src_frame_rate = fps;
         a->rc_attr.h264_vbr.dst_frame_rate = fps;
-        a->rc_attr.h264_vbr.max_bit_rate = cfg->max_bitrate ? cfg->max_bitrate / 1000 : kbps;
+        /* a live bitrate change must not stay under an older, lower ceiling */
+        a->rc_attr.h264_vbr.max_bit_rate =
+            cfg->max_bitrate / 1000 > kbps ? cfg->max_bitrate / 1000 : kbps;
         break;
     }
 }
@@ -827,6 +888,8 @@ static void osd_chn_attr(const struct his_osd *o, ot_rgn_chn_attr *ca);
  * snapshot has the same text burned in. The regions are shared with the video
  * channel (one RGN handle, two attachments): a new bitmap shows on both. Called
  * with ctx->lock held.
+ * shortcut: a region keeps one JPEG channel (o->jchn), so only the first JPEG
+ * channel of a stream gets the OSD; give it a list if a second one is needed.
  */
 static void osd_jpeg_attach(rss_hal_ctx_t *ctx, int jchn, int vsrc)
 {
@@ -871,6 +934,8 @@ static int his_jpeg_create(rss_hal_ctx_t *ctx, int chn, const rss_video_config_t
     ot_mpp_chn dst = {.mod_id = OT_ID_VENC, .dev_id = 0, .chn_id = chn};
     int vsrc = -1, ret = RSS_ERR_IO;
 
+    if (chn < HIS_VID_CHN) /* 0 and 1 are the video channels */
+        return RSS_ERR_INVAL;
     pthread_mutex_lock(&ctx->lock);
     if (c->open) {
         pthread_mutex_unlock(&ctx->lock);
@@ -894,7 +959,8 @@ static int his_jpeg_create(rss_hal_ctx_t *ctx, int chn, const rss_video_config_t
     ea.venc_attr.pic_width = cfg->width;
     ea.venc_attr.pic_height = cfg->height;
     /* jpege wants w*h bytes at least, both rounded up to 16 (3686400 at 2560x1440) */
-    ea.venc_attr.buf_size = ((((cfg->width + 15) & ~15u) * ((cfg->height + 15) & ~15u)) + 63) & ~63u;
+    ea.venc_attr.buf_size =
+        ((((cfg->width + 15) & ~15u) * ((cfg->height + 15) & ~15u)) + 63) & ~63u;
     ea.venc_attr.is_by_frame = TD_TRUE;
     ea.venc_attr.jpeg_attr.recv_mode = OT_VENC_PIC_RECV_SINGLE;
     if (p_ss_mpi_venc_create_chn(chn, &ea) != TD_SUCCESS) {
@@ -904,7 +970,8 @@ static int his_jpeg_create(rss_hal_ctx_t *ctx, int chn, const rss_video_config_t
     memset(&jp, 0, sizeof(jp));
     if (p_ss_mpi_venc_get_jpeg_param(chn, &jp) == TD_SUCCESS) {
         jp.qfactor = cfg->init_qp > 0 && cfg->init_qp < 100 ? (uint32_t)cfg->init_qp : 75;
-        p_ss_mpi_venc_set_jpeg_param(chn, &jp);
+        if (p_ss_mpi_venc_set_jpeg_param(chn, &jp) != TD_SUCCESS)
+            LOG_WARN("jpeg chn %d: qfactor %u not set", chn, jp.qfactor);
     }
     {
         /* The JPEG channel takes every frame VPSS sends it unless told
@@ -913,7 +980,7 @@ static int his_jpeg_create(rss_hal_ctx_t *ctx, int chn, const rss_video_config_t
          * Thin it to the configured snapshot rate. */
         ot_venc_chn_param cp;
         const rss_video_config_t *vc = &ctx->chn[vsrc].cfg;
-        int sfps = vc->fps_den ? (int)(vc->fps_num / vc->fps_den) : 15;
+        int sfps = (int)cfg_fps(vc);
         int dfps = cfg->fps_den ? (int)(cfg->fps_num / cfg->fps_den) : 1;
 
         memset(&cp, 0, sizeof(cp));
@@ -953,8 +1020,6 @@ out:
 static int his_jpeg_get_frame(rss_hal_ctx_t *ctx, his_chn_t *c, int chn, rss_frame_t *frame)
 {
     ot_venc_chn_status st;
-    ot_venc_stream stream;
-    ot_venc_pack packs[HIS_MAX_PACKS];
     uint32_t len = 0;
 
     memset(&st, 0, sizeof(st));
@@ -962,21 +1027,29 @@ static int his_jpeg_get_frame(rss_hal_ctx_t *ctx, his_chn_t *c, int chn, rss_fra
         return RSS_ERR_IO;
     if (st.cur_packs == 0)
         return -EAGAIN;
-    memset(&stream, 0, sizeof(stream));
-    stream.pack = packs;
-    stream.pack_cnt = st.cur_packs < HIS_MAX_PACKS ? st.cur_packs : HIS_MAX_PACKS;
-    if (p_ss_mpi_venc_get_stream(chn, &stream, 0) != TD_SUCCESS)
+    memset(&c->stream, 0, sizeof(c->stream));
+    c->stream.pack = c->packs;
+    c->stream.pack_cnt = st.cur_packs < HIS_MAX_PACKS ? st.cur_packs : HIS_MAX_PACKS;
+    if (p_ss_mpi_venc_get_stream(chn, &c->stream, 0) != TD_SUCCESS)
         return -EAGAIN;
-    for (uint32_t i = 0; i < stream.pack_cnt; i++) {
-        uint32_t n = packs[i].len > packs[i].offset ? packs[i].len - packs[i].offset : 0;
+    if (c->stream.pack_cnt == 0) {
+        p_ss_mpi_venc_release_stream(chn, &c->stream);
+        return -EAGAIN;
+    }
+    for (uint32_t i = 0; i < c->stream.pack_cnt; i++) {
+        uint32_t n =
+            c->packs[i].len > c->packs[i].offset ? c->packs[i].len - c->packs[i].offset : 0;
 
-        if (len + n > c->jcap)
-            break;
-        memcpy(c->jbuf + len, packs[i].addr + packs[i].offset, n);
+        if (len + n > c->jcap) { /* a cut-off JPEG is not a snapshot */
+            LOG_WARN("jpeg chn %d: frame is larger than the %u byte buffer", chn, c->jcap);
+            p_ss_mpi_venc_release_stream(chn, &c->stream);
+            return RSS_ERR_IO;
+        }
+        memcpy(c->jbuf + len, c->packs[i].addr + c->packs[i].offset, n);
         len += n;
     }
-    frame->timestamp = (int64_t)packs[0].pts - ctx->pts_offset_us;
-    p_ss_mpi_venc_release_stream(chn, &stream);
+    frame->timestamp = (int64_t)c->packs[0].pts - ctx->pts_offset_us;
+    p_ss_mpi_venc_release_stream(chn, &c->stream);
     c->nals[0].data = c->jbuf;
     c->nals[0].length = len;
     c->nals[0].type = RSS_NAL_JPEG_FRAME;
@@ -1000,7 +1073,7 @@ static int his_enc_create_channel(void *vctx, int chn, const rss_video_config_t 
     ot_payload_type pt;
     ot_mpp_chn src = {.mod_id = OT_ID_VPSS, .dev_id = HIS_VPSS_GRP, .chn_id = chn};
     ot_mpp_chn dst = {.mod_id = OT_ID_VENC, .dev_id = 0, .chn_id = chn};
-    uint32_t fps, ref_ratio;
+    uint32_t fps;
     td_bool ref_share;
     int ret;
 
@@ -1018,7 +1091,7 @@ static int his_enc_create_channel(void *vctx, int chn, const rss_video_config_t 
     if ((ret = vpss_up(ctx)) != RSS_OK)
         goto out;
     pt = cfg->codec == RSS_CODEC_H265 ? OT_PT_H265 : OT_PT_H264;
-    fps = cfg->fps_den ? cfg->fps_num / cfg->fps_den : 15;
+    fps = cfg_fps(cfg);
 
     memset(&va, 0, sizeof(va));
     va.width = cfg->width;
@@ -1030,7 +1103,7 @@ static int his_enc_create_channel(void *vctx, int chn, const rss_video_config_t 
     va.pixel_format = OT_PIXEL_FORMAT_YVU_SEMIPLANAR_420;
     va.compress_mode = OT_COMPRESS_MODE_NONE;
     va.frame_rate.src_frame_rate = (td_s32)ctx->sns->fps;
-    va.frame_rate.dst_frame_rate = (td_s32)(fps ? fps : 15);
+    va.frame_rate.dst_frame_rate = (td_s32)fps;
     va.aspect_ratio.mode = OT_ASPECT_RATIO_NONE;
     va.mirror_en = ctx->hflip ? TD_TRUE : TD_FALSE;
     va.flip_en = ctx->vflip ? TD_TRUE : TD_FALSE;
@@ -1050,24 +1123,24 @@ static int his_enc_create_channel(void *vctx, int chn, const rss_video_config_t 
     /* The smallest stream buffer h265e/h264e accept: half the YUV420 frame,
      * w*h*3/4 (2.7 MB at 2560x1440). The MMZ is small. */
     ea.venc_attr.buf_size = (cfg->width * cfg->height * 3 / 4 + 63) & ~63u;
-    ea.venc_attr.profile = cfg->codec == RSS_CODEC_H264 ? (cfg->profile < 0 ? 1 : (uint32_t)cfg->profile) : 0;
+    ea.venc_attr.profile =
+        cfg->codec == RSS_CODEC_H264 ? (cfg->profile < 0 ? 1 : (uint32_t)cfg->profile) : 0;
     ea.venc_attr.is_by_frame = TD_TRUE;
+    /*
+     * Shared recon buffers save one 3.8 MB buffer at 2560x1440. Without that the
+     * 28 MB MMZ has no room for the JPEG channel. RSS_HISI_REF_SHARE=0 turns it off.
+     */
     {
-        /* Reference frame compression ratio in percent. The lower, the less MMZ the
-         * recon buffers take (70: 3.8 MB each at 2560x1440). */
-        const char *e = getenv("RSS_HISI_REF_RATIO");
-        ref_ratio = e && atoi(e) >= 70 ? (uint32_t)atoi(e) : 70;
-        /* Shared recon buffers save one 3.8 MB buffer at 2560x1440. Without that the
-         * 28 MB MMZ has no room for the JPEG channel. RSS_HISI_REF_SHARE=0 turns it off. */
-        e = getenv("RSS_HISI_REF_SHARE");
+        const char *e = getenv("RSS_HISI_REF_SHARE");
+
         ref_share = e && !atoi(e) ? TD_FALSE : TD_TRUE;
     }
     if (pt == OT_PT_H265) {
         ea.venc_attr.h265_attr.rcn_ref_share_buf_en = ref_share;
-        ea.venc_attr.h265_attr.frame_buf_ratio = ref_ratio;
+        ea.venc_attr.h265_attr.frame_buf_ratio = HIS_REF_RATIO;
     } else {
         ea.venc_attr.h264_attr.rcn_ref_share_buf_en = ref_share;
-        ea.venc_attr.h264_attr.frame_buf_ratio = ref_ratio;
+        ea.venc_attr.h264_attr.frame_buf_ratio = HIS_REF_RATIO;
     }
     fill_rc(&ea, pt, cfg->rc_mode, cfg, cfg->bitrate);
     ea.gop_attr.gop_mode = OT_VENC_GOP_MODE_NORMAL_P;
@@ -1097,69 +1170,87 @@ static int his_enc_destroy_channel(void *vctx, int chn)
 {
     rss_hal_ctx_t *ctx = vctx;
     his_chn_t *c = get_chn(ctx, chn);
-    ot_mpp_chn src = {.mod_id = OT_ID_VPSS, .dev_id = HIS_VPSS_GRP, .chn_id = chn};
-    ot_mpp_chn dst = {.mod_id = OT_ID_VENC, .dev_id = 0, .chn_id = chn};
 
-    if (!c || !c->open)
+    if (!c)
         return RSS_ERR_INVAL;
     pthread_mutex_lock(&ctx->lock);
-    if (c->jpeg) {
-        src.chn_id = c->vsrc;
-        osd_jpeg_detach(ctx, chn);
+    if (!c->open) {
+        pthread_mutex_unlock(&ctx->lock);
+        return RSS_ERR_INVAL;
     }
-    if (c->started)
-        p_ss_mpi_venc_stop_chn(chn);
-    p_ss_mpi_sys_unbind(&src, &dst);
-    p_ss_mpi_venc_destroy_chn(chn);
-    if (!c->jpeg)
-        p_ss_mpi_vpss_disable_chn(HIS_VPSS_GRP, chn);
-    free(c->jbuf);
-    memset(c, 0, sizeof(*c));
+    chn_destroy_locked(ctx, chn);
     pthread_mutex_unlock(&ctx->lock);
     return RSS_OK;
 }
 
 static int his_enc_start(void *vctx, int chn)
 {
-    his_chn_t *c = get_chn(vctx, chn);
+    rss_hal_ctx_t *ctx = vctx;
+    his_chn_t *c = get_chn(ctx, chn);
     ot_venc_start_param sp = {.recv_pic_num = -1};
+    td_s32 r;
 
-    if (!c || !c->open)
+    if (!c)
         return RSS_ERR_INVAL;
-    if (c->started)
-        return RSS_OK;
-    MPI_CHECK(p_ss_mpi_venc_start_chn(chn, &sp));
-    c->started = true;
+    pthread_mutex_lock(&ctx->lock);
+    if (!c->open) {
+        pthread_mutex_unlock(&ctx->lock);
+        return RSS_ERR_INVAL;
+    }
+    r = c->started ? TD_SUCCESS : p_ss_mpi_venc_start_chn(chn, &sp);
+    if (r == TD_SUCCESS)
+        c->started = true;
+    pthread_mutex_unlock(&ctx->lock);
+    if (r != TD_SUCCESS) {
+        LOG_ERR("venc start chn %d failed: 0x%08x", chn, (unsigned)r);
+        return RSS_ERR_IO;
+    }
     return RSS_OK;
 }
 
 static int his_enc_stop(void *vctx, int chn)
 {
-    his_chn_t *c = get_chn(vctx, chn);
+    rss_hal_ctx_t *ctx = vctx;
+    his_chn_t *c = get_chn(ctx, chn);
+    td_s32 r;
 
-    if (!c || !c->open)
+    if (!c)
         return RSS_ERR_INVAL;
-    if (!c->started)
-        return RSS_OK;
-    MPI_CHECK(p_ss_mpi_venc_stop_chn(chn));
-    c->started = false;
+    pthread_mutex_lock(&ctx->lock);
+    if (!c->open) {
+        pthread_mutex_unlock(&ctx->lock);
+        return RSS_ERR_INVAL;
+    }
+    r = c->started ? p_ss_mpi_venc_stop_chn(chn) : TD_SUCCESS;
+    if (r == TD_SUCCESS)
+        c->started = false;
+    pthread_mutex_unlock(&ctx->lock);
+    if (r != TD_SUCCESS) {
+        LOG_ERR("venc stop chn %d failed: 0x%08x", chn, (unsigned)r);
+        return RSS_ERR_IO;
+    }
     return RSS_OK;
 }
 
 static int his_enc_poll(void *vctx, int chn, uint32_t timeout_ms)
 {
-    his_chn_t *c = get_chn(vctx, chn);
-    fd_set rfds;
-    struct timeval tv;
-    int r;
+    rss_hal_ctx_t *ctx = vctx;
+    his_chn_t *c = get_chn(ctx, chn);
+    struct pollfd pfd;
+    int r, fd = -1;
 
-    if (!c || !c->started || c->fd < 0)
+    if (!c)
         return RSS_ERR_INVAL;
-    FD_ZERO(&rfds);
-    FD_SET(c->fd, &rfds);
-    tv.tv_sec = timeout_ms / 1000;
-    tv.tv_usec = (timeout_ms % 1000) * 1000;
-    r = select(c->fd + 1, &rfds, NULL, NULL, &tv);
+    pthread_mutex_lock(&ctx->lock);
+    if (c->started)
+        fd = c->fd;
+    pthread_mutex_unlock(&ctx->lock);
+    if (fd < 0)
+        return RSS_ERR_INVAL;
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    r = poll(&pfd, 1, (int)timeout_ms);
     if (r < 0)
         return errno == EINTR ? RSS_ERR_TIMEOUT : RSS_ERR_IO;
     return r == 0 ? RSS_ERR_TIMEOUT : RSS_OK;
@@ -1268,11 +1359,20 @@ static int his_enc_release_frame(void *vctx, int chn, rss_frame_t *frame)
 
 static int his_enc_request_idr(void *vctx, int chn)
 {
-    his_chn_t *c = get_chn(vctx, chn);
+    rss_hal_ctx_t *ctx = vctx;
+    his_chn_t *c = get_chn(ctx, chn);
+    td_s32 r = TD_FAILURE;
 
-    if (!c || !c->open)
+    if (!c)
         return RSS_ERR_INVAL;
-    MPI_CHECK(p_ss_mpi_venc_request_idr(chn, TD_TRUE));
+    pthread_mutex_lock(&ctx->lock);
+    if (c->open)
+        r = p_ss_mpi_venc_request_idr(chn, TD_TRUE);
+    pthread_mutex_unlock(&ctx->lock);
+    if (r != TD_SUCCESS) {
+        LOG_ERR("venc request idr chn %d failed: 0x%08x", chn, (unsigned)r);
+        return RSS_ERR_IO;
+    }
     return RSS_OK;
 }
 
@@ -1288,35 +1388,42 @@ static int his_apply_rc(his_chn_t *c, int chn)
     return RSS_OK;
 }
 
+/* Change one rate control field of an open channel and re-send the attributes. */
+static int his_rc_update(rss_hal_ctx_t *ctx, int chn, rss_rc_mode_t *mode, uint32_t *bitrate,
+                         uint32_t *gop)
+{
+    his_chn_t *c = get_chn(ctx, chn);
+    int ret = RSS_ERR_INVAL;
+
+    if (!c)
+        return RSS_ERR_INVAL;
+    pthread_mutex_lock(&ctx->lock);
+    if (c->open) {
+        if (mode)
+            c->cfg.rc_mode = *mode;
+        if (bitrate)
+            c->cfg.bitrate = *bitrate;
+        if (gop)
+            c->cfg.gop_length = *gop;
+        ret = his_apply_rc(c, chn);
+    }
+    pthread_mutex_unlock(&ctx->lock);
+    return ret;
+}
+
 static int his_enc_set_rc_mode(void *vctx, int chn, rss_rc_mode_t mode, uint32_t bitrate)
 {
-    his_chn_t *c = get_chn(vctx, chn);
-
-    if (!c || !c->open)
-        return RSS_ERR_INVAL;
-    c->cfg.rc_mode = mode;
-    c->cfg.bitrate = bitrate;
-    return his_apply_rc(c, chn);
+    return his_rc_update(vctx, chn, &mode, &bitrate, NULL);
 }
 
 static int his_enc_set_bitrate(void *vctx, int chn, uint32_t bitrate)
 {
-    his_chn_t *c = get_chn(vctx, chn);
-
-    if (!c || !c->open)
-        return RSS_ERR_INVAL;
-    c->cfg.bitrate = bitrate;
-    return his_apply_rc(c, chn);
+    return his_rc_update(vctx, chn, NULL, &bitrate, NULL);
 }
 
 static int his_enc_set_gop(void *vctx, int chn, uint32_t gop)
 {
-    his_chn_t *c = get_chn(vctx, chn);
-
-    if (!c || !c->open || !gop)
-        return RSS_ERR_INVAL;
-    c->cfg.gop_length = gop;
-    return his_apply_rc(c, chn);
+    return gop ? his_rc_update(vctx, chn, NULL, NULL, &gop) : RSS_ERR_INVAL;
 }
 
 static int his_enc_get_channel_attr(void *vctx, int chn, rss_video_config_t *cfg)
@@ -1355,13 +1462,15 @@ static int his_enc_get_gop(void *vctx, int chn, uint32_t *gop)
  * so the picture is turned in VPSS, per channel. The state is kept for channels
  * created later (rvd sets flip before it opens the streams).
  */
-static int his_set_flip(rss_hal_ctx_t *ctx, int h, int v)
+static int his_set_flip(rss_hal_ctx_t *ctx, int h, int v) /* -1: keep that axis */
 {
     int ret = RSS_OK;
 
     pthread_mutex_lock(&ctx->lock);
-    ctx->hflip = h ? 1 : 0;
-    ctx->vflip = v ? 1 : 0;
+    if (h >= 0)
+        ctx->hflip = h ? 1 : 0;
+    if (v >= 0)
+        ctx->vflip = v ? 1 : 0;
     for (int i = 0; i < HIS_MAX_CHN; i++) {
         ot_vpss_chn_attr va;
 
@@ -1382,16 +1491,12 @@ static int his_set_flip(rss_hal_ctx_t *ctx, int h, int v)
 
 static int his_isp_set_hflip(void *vctx, int enable)
 {
-    rss_hal_ctx_t *ctx = vctx;
-
-    return his_set_flip(ctx, enable, ctx->vflip);
+    return his_set_flip(vctx, enable, -1);
 }
 
 static int his_isp_set_vflip(void *vctx, int enable)
 {
-    rss_hal_ctx_t *ctx = vctx;
-
-    return his_set_flip(ctx, ctx->hflip, enable);
+    return his_set_flip(vctx, -1, enable);
 }
 
 static int his_isp_get_hvflip(void *vctx, int *h, int *v)
@@ -1400,8 +1505,10 @@ static int his_isp_get_hvflip(void *vctx, int *h, int *v)
 
     if (!h || !v)
         return RSS_ERR_INVAL;
+    pthread_mutex_lock(&ctx->lock);
     *h = ctx->hflip;
     *v = ctx->vflip;
+    pthread_mutex_unlock(&ctx->lock);
     return RSS_OK;
 }
 
@@ -1434,7 +1541,14 @@ static int his_osd_create_region(void *vctx, int *handle, const rss_osd_region_t
     ot_rgn_attr ra;
     int i;
 
-    if (!ctx || !handle || !a || a->type != RSS_OSD_PIC || a->width < 2 || a->height < 2)
+    if (!ctx || !handle || !a)
+        return RSS_ERR_INVAL;
+    /* shortcut: no OT_RGN_COVER (privacy mask) yet; rvd's COVER regions answer NOTSUP */
+    if (a->type == RSS_OSD_COVER || a->type == RSS_OSD_PIC_RMEM)
+        return RSS_ERR_NOTSUP;
+    /* 4096 is rvd's own bound; the SDK's overlay limit is not checked here */
+    if (a->type != RSS_OSD_PIC || a->width < 2 || a->height < 2 || a->width > 4096 ||
+        a->height > 4096)
         return RSS_ERR_INVAL;
     pthread_mutex_lock(&ctx->lock);
     for (i = 0; i < HIS_MAX_OSD && ctx->osd[i].used; i++)
@@ -1471,11 +1585,16 @@ static int his_osd_create_region(void *vctx, int *handle, const rss_osd_region_t
 static int his_osd_destroy_region(void *vctx, int handle)
 {
     rss_hal_ctx_t *ctx = vctx;
-    struct his_osd *o = osd_get(ctx, handle);
+    struct his_osd *o;
 
-    if (!o)
+    if (!ctx)
         return RSS_ERR_INVAL;
     pthread_mutex_lock(&ctx->lock);
+    o = osd_get(ctx, handle);
+    if (!o) {
+        pthread_mutex_unlock(&ctx->lock);
+        return RSS_ERR_INVAL;
+    }
     if (o->jchn) {
         ot_mpp_chn jc = {.mod_id = OT_ID_VENC, .dev_id = 0, .chn_id = o->jchn - 1};
 
@@ -1495,19 +1614,30 @@ static int his_osd_destroy_region(void *vctx, int handle)
 static int his_osd_register_region(void *vctx, int handle, int grp)
 {
     rss_hal_ctx_t *ctx = vctx;
-    struct his_osd *o = osd_get(ctx, handle);
+    struct his_osd *o;
     ot_mpp_chn chn = {.mod_id = OT_ID_VENC, .dev_id = 0, .chn_id = grp};
     ot_rgn_chn_attr ca;
+    td_s32 r;
 
-    if (!o || o->attached)
+    if (!ctx)
         return RSS_ERR_INVAL;
+    pthread_mutex_lock(&ctx->lock);
+    o = osd_get(ctx, handle);
+    if (!o || o->attached) {
+        pthread_mutex_unlock(&ctx->lock);
+        return RSS_ERR_INVAL;
+    }
     osd_chn_attr(o, &ca);
-    MPI_CHECK(p_ss_mpi_rgn_attach_to_chn(handle, &chn, &ca));
+    r = p_ss_mpi_rgn_attach_to_chn(handle, &chn, &ca);
+    if (r != TD_SUCCESS) {
+        LOG_ERR("rgn attach %d to chn %d failed: 0x%08x", handle, grp, (unsigned)r);
+        pthread_mutex_unlock(&ctx->lock);
+        return RSS_ERR_IO;
+    }
     o->attached = true;
     o->grp = grp;
     /* rvd creates the JPEG channels before rod registers the regions, so
      * the JPEG copy of this stream takes the region here too */
-    pthread_mutex_lock(&ctx->lock);
     for (int j = HIS_VID_CHN; j < HIS_MAX_CHN; j++) {
         if (ctx->chn[j].open && ctx->chn[j].jpeg && ctx->chn[j].vsrc == grp) {
             osd_jpeg_attach(ctx, j, grp);
@@ -1521,23 +1651,37 @@ static int his_osd_register_region(void *vctx, int handle, int grp)
 static int his_osd_unregister_region(void *vctx, int handle, int grp)
 {
     rss_hal_ctx_t *ctx = vctx;
-    struct his_osd *o = osd_get(ctx, handle);
+    struct his_osd *o;
     ot_mpp_chn chn = {.mod_id = OT_ID_VENC, .dev_id = 0, .chn_id = grp};
+    td_s32 r;
 
-    if (!o || !o->attached)
+    if (!ctx)
         return RSS_ERR_INVAL;
+    pthread_mutex_lock(&ctx->lock);
+    o = osd_get(ctx, handle);
+    if (!o || !o->attached) {
+        pthread_mutex_unlock(&ctx->lock);
+        return RSS_ERR_INVAL;
+    }
     if (o->jchn) {
         ot_mpp_chn jc = {.mod_id = OT_ID_VENC, .dev_id = 0, .chn_id = o->jchn - 1};
 
         p_ss_mpi_rgn_detach_from_chn(handle, &jc);
         o->jchn = 0;
     }
-    MPI_CHECK(p_ss_mpi_rgn_detach_from_chn(handle, &chn));
-    o->attached = false;
+    r = p_ss_mpi_rgn_detach_from_chn(handle, &chn);
+    if (r == TD_SUCCESS)
+        o->attached = false;
+    pthread_mutex_unlock(&ctx->lock);
+    if (r != TD_SUCCESS) {
+        LOG_ERR("rgn detach %d from chn %d failed: 0x%08x", handle, grp, (unsigned)r);
+        return RSS_ERR_IO;
+    }
     return RSS_OK;
 }
 
-static int his_osd_apply(rss_hal_ctx_t *ctx, int handle)
+/* Push a region's position, layer, alpha and visibility to its channels. ctx->lock held. */
+static int osd_apply_locked(rss_hal_ctx_t *ctx, int handle)
 {
     struct his_osd *o = osd_get(ctx, handle);
     ot_mpp_chn chn;
@@ -1560,10 +1704,18 @@ static int his_osd_apply(rss_hal_ctx_t *ctx, int handle)
 
 static int his_osd_set_region_attr(void *vctx, int handle, const rss_osd_region_t *a)
 {
-    struct his_osd *o = osd_get(vctx, handle);
+    rss_hal_ctx_t *ctx = vctx;
+    struct his_osd *o;
+    int ret;
 
-    if (!o || !a)
+    if (!ctx || !a)
         return RSS_ERR_INVAL;
+    pthread_mutex_lock(&ctx->lock);
+    o = osd_get(ctx, handle);
+    if (!o) {
+        pthread_mutex_unlock(&ctx->lock);
+        return RSS_ERR_INVAL;
+    }
     o->x = a->x;
     o->y = a->y;
     o->layer = a->layer;
@@ -1571,22 +1723,38 @@ static int his_osd_set_region_attr(void *vctx, int handle, const rss_osd_region_
         o->fg_alpha = a->fg_alpha;
         o->bg_alpha = a->bg_alpha;
     }
-    return his_osd_apply(vctx, handle);
+    ret = osd_apply_locked(ctx, handle);
+    pthread_mutex_unlock(&ctx->lock);
+    return ret;
 }
 
+/*
+ * data is BGRA, o->w x o->h pixels. o->w and o->h are the region size rounded up
+ * to even (the overlay needs even sizes), so the caller passes the rounded size.
+ */
 static int his_osd_update_region_data(void *vctx, int handle, const uint8_t *data)
 {
-    struct his_osd *o = osd_get(vctx, handle);
+    rss_hal_ctx_t *ctx = vctx;
+    struct his_osd *o;
     ot_bmp bmp;
-
-    if (!o || !data)
-        return RSS_ERR_INVAL;
-    size_t n = (size_t)o->w * (size_t)o->h;
-    uint16_t *px = malloc(n * sizeof(*px));
+    uint16_t *px;
+    size_t n;
     int ret = RSS_OK;
 
-    if (!px)
+    if (!ctx || !data)
+        return RSS_ERR_INVAL;
+    pthread_mutex_lock(&ctx->lock);
+    o = osd_get(ctx, handle);
+    if (!o) {
+        pthread_mutex_unlock(&ctx->lock);
+        return RSS_ERR_INVAL;
+    }
+    n = (size_t)o->w * (size_t)o->h;
+    px = malloc(n * sizeof(*px));
+    if (!px) {
+        pthread_mutex_unlock(&ctx->lock);
         return RSS_ERR_NOMEM;
+    }
     /* BGRA bytes to ARGB1555: the alpha keeps one bit, so the text edge is not smooth */
     for (size_t i = 0; i < n; i++) {
         const uint8_t *b = data + i * 4;
@@ -1602,21 +1770,32 @@ static int his_osd_update_region_data(void *vctx, int handle, const uint8_t *dat
         LOG_ERR("rgn set_bmp %d failed", handle);
         ret = RSS_ERR_IO;
     }
+    pthread_mutex_unlock(&ctx->lock);
     free(px);
     return ret;
 }
 
 static int his_osd_show_region(void *vctx, int handle, int grp, int show, int layer)
 {
-    struct his_osd *o = osd_get(vctx, handle);
+    rss_hal_ctx_t *ctx = vctx;
+    struct his_osd *o;
+    int ret;
 
     (void)grp;
-    if (!o)
+    if (!ctx)
         return RSS_ERR_INVAL;
+    pthread_mutex_lock(&ctx->lock);
+    o = osd_get(ctx, handle);
+    if (!o) {
+        pthread_mutex_unlock(&ctx->lock);
+        return RSS_ERR_INVAL;
+    }
     o->show = show ? true : false;
     if (layer > 0)
         o->layer = layer - 1; /* rvd passes the layer plus one */
-    return his_osd_apply(vctx, handle);
+    ret = osd_apply_locked(ctx, handle);
+    pthread_mutex_unlock(&ctx->lock);
+    return ret;
 }
 
 static int his_osd_show(void *vctx, int handle, int grp, bool show)
@@ -1651,20 +1830,32 @@ static int his_osd_set_pool_size(void *vctx, uint32_t bytes)
 struct his_md {
     rss_ivs_move_param_t p;
     rss_ivs_move_result_t res;
+    rss_ivs_move_result_t snap; /* the copy get_result hands out, stable until the next call */
     uint8_t *bg;
     int vchn;
-    bool run, have_res, depth_set;
+    atomic_bool run;
+    bool have_res, closing, depth_set;
+    uint32_t old_depth; /* the VPSS channel depth before start, restored by stop */
+    atomic_int users;   /* callers inside a wait; destroy_move drains them */
     pthread_t thr;
     pthread_mutex_t m;
     pthread_cond_t cv;
-    rss_hal_ctx_t *ctx;
 };
 
+/* Compare one frame with the background and publish the result. */
 static void md_process(struct his_md *md, const ot_video_frame *v)
 {
     uint32_t w = v->width, h = v->height, stride = v->stride[0];
-    uint8_t *y = p_ss_mpi_sys_mmap_cached(v->phys_addr[0], stride * h);
+    rss_ivs_move_param_t p;
+    rss_ivs_move_result_t res;
+    uint8_t *y;
 
+    pthread_mutex_lock(&md->m);
+    p = md->p;
+    pthread_mutex_unlock(&md->m);
+    if (p.width <= 0 || p.height <= 0)
+        return;
+    y = p_ss_mpi_sys_mmap_cached(v->phys_addr[0], stride * h);
     if (!y)
         return;
     p_ss_mpi_sys_flush_cache(v->phys_addr[0], y, stride * h);
@@ -1677,14 +1868,13 @@ static void md_process(struct his_md *md, const ot_video_frame *v)
         for (uint32_t j = 0; j < h; j++)
             memcpy(md->bg + (size_t)j * w, y + (size_t)j * stride, w);
     }
-    pthread_mutex_lock(&md->m);
-    memset(&md->res, 0, sizeof(md->res));
-    for (int i = 0; i < md->p.roi_count && i < RSS_IVS_MAX_ROI; i++) {
-        int thr = 40 - (md->p.sense[i] > 4 ? 4 : md->p.sense[i]) * 6;
-        uint32_t sx = (uint32_t)md->p.roi[i].p0_x * w / (uint32_t)md->p.width;
-        uint32_t ex = ((uint32_t)md->p.roi[i].p1_x + 1) * w / (uint32_t)md->p.width;
-        uint32_t sy = (uint32_t)md->p.roi[i].p0_y * h / (uint32_t)md->p.height;
-        uint32_t ey = ((uint32_t)md->p.roi[i].p1_y + 1) * h / (uint32_t)md->p.height;
+    memset(&res, 0, sizeof(res));
+    for (int i = 0; i < p.roi_count && i < RSS_IVS_MAX_ROI; i++) {
+        int thr = 40 - (p.sense[i] > 4 ? 4 : p.sense[i]) * 6;
+        uint32_t sx = (uint32_t)p.roi[i].p0_x * w / (uint32_t)p.width;
+        uint32_t ex = ((uint32_t)p.roi[i].p1_x + 1) * w / (uint32_t)p.width;
+        uint32_t sy = (uint32_t)p.roi[i].p0_y * h / (uint32_t)p.height;
+        uint32_t ey = ((uint32_t)p.roi[i].p1_y + 1) * h / (uint32_t)p.height;
         long cnt = 0, tot;
 
         if (ex > w)
@@ -1705,29 +1895,73 @@ static void md_process(struct his_md *md, const ot_video_frame *v)
                 *b = (uint8_t)(*b + (d >> 3));
             }
         }
-        md->res.ret_roi[i] = cnt * 50 > tot ? 1 : 0;
+        res.ret_roi[i] = cnt * 50 > tot ? 1 : 0;
     }
+    p_ss_mpi_sys_munmap(y, stride * h);
+    pthread_mutex_lock(&md->m);
+    md->res = res;
     md->have_res = true;
     pthread_cond_signal(&md->cv);
     pthread_mutex_unlock(&md->m);
-    p_ss_mpi_sys_munmap(y, stride * h);
 }
 
 static void *md_thread(void *arg)
 {
     struct his_md *md = arg;
-    int n = 0;
+    unsigned n = 0;
 
     while (md->run) {
         ot_video_frame_info fi;
+        int skip;
 
-        if (p_ss_mpi_vpss_get_chn_frame(HIS_VPSS_GRP, md->vchn, &fi, 1000) != TD_SUCCESS)
+        if (p_ss_mpi_vpss_get_chn_frame(HIS_VPSS_GRP, md->vchn, &fi, 1000) != TD_SUCCESS) {
+            usleep(20000); /* the group or channel may be gone: do not spin */
             continue;
-        if (n++ % (md->p.skip_frame_count + 1) == 0)
+        }
+        pthread_mutex_lock(&md->m);
+        skip = md->p.skip_frame_count;
+        pthread_mutex_unlock(&md->m);
+        if (n++ % (unsigned)(skip < 0 ? 1 : skip + 1) == 0)
             md_process(md, &fi.video_frame);
         p_ss_mpi_vpss_release_chn_frame(HIS_VPSS_GRP, md->vchn, &fi);
     }
     return NULL;
+}
+
+/* Stop the thread and give the VPSS channel its old depth back. */
+static void md_stop(struct his_md *md)
+{
+    ot_vpss_chn_attr va;
+
+    if (!atomic_exchange(&md->run, false))
+        return;
+    pthread_join(md->thr, NULL);
+    if (md->depth_set && p_ss_mpi_vpss_get_chn_attr(HIS_VPSS_GRP, md->vchn, &va) == TD_SUCCESS) {
+        va.depth = md->old_depth;
+        p_ss_mpi_vpss_set_chn_attr(HIS_VPSS_GRP, md->vchn, &va);
+    }
+    md->depth_set = false;
+}
+
+/* The detector of ctx with one more user, or NULL. Pair with md_put(). */
+static struct his_md *md_acquire(rss_hal_ctx_t *ctx)
+{
+    struct his_md *md;
+
+    pthread_mutex_lock(&ctx->lock);
+    md = ctx->md;
+    if (md)
+        atomic_fetch_add(&md->users, 1);
+    pthread_mutex_unlock(&ctx->lock);
+    return md;
+}
+
+static void md_put(struct his_md *md)
+{
+    pthread_mutex_lock(&md->m);
+    atomic_fetch_sub(&md->users, 1);
+    pthread_cond_broadcast(&md->cv);
+    pthread_mutex_unlock(&md->m);
 }
 
 static int his_ivs_nop(void *vctx, int a)
@@ -1740,9 +1974,11 @@ static int his_ivs_nop(void *vctx, int a)
 static void *his_ivs_create_move(void *vctx, void *param)
 {
     struct his_md *md;
+    pthread_condattr_t ca;
 
     (void)vctx;
-    if (!param || ((rss_ivs_move_param_t *)param)->width <= 0 || ((rss_ivs_move_param_t *)param)->height <= 0)
+    if (!param || ((rss_ivs_move_param_t *)param)->width <= 0 ||
+        ((rss_ivs_move_param_t *)param)->height <= 0)
         return NULL;
     md = calloc(1, sizeof(*md));
     if (!md)
@@ -1750,17 +1986,33 @@ static void *his_ivs_create_move(void *vctx, void *param)
     md->p = *(rss_ivs_move_param_t *)param;
     md->vchn = -1;
     pthread_mutex_init(&md->m, NULL);
-    pthread_cond_init(&md->cv, NULL);
+    /* the poll wait is a timeout, so it must not follow a wall clock that NTP can jump */
+    pthread_condattr_init(&ca);
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+    pthread_cond_init(&md->cv, &ca);
+    pthread_condattr_destroy(&ca);
     return md;
 }
 
 static int his_ivs_destroy_move(void *vctx, void *handle)
 {
+    rss_hal_ctx_t *ctx = vctx;
     struct his_md *md = handle;
 
-    (void)vctx;
     if (!md)
         return RSS_ERR_INVAL;
+    md_stop(md);
+    /* no new user can find it after this; then wait for the ones inside */
+    pthread_mutex_lock(&ctx->lock);
+    if (ctx->md == md)
+        ctx->md = NULL;
+    pthread_mutex_unlock(&ctx->lock);
+    pthread_mutex_lock(&md->m);
+    md->closing = true;
+    pthread_cond_broadcast(&md->cv);
+    while (atomic_load(&md->users) > 0)
+        pthread_cond_wait(&md->cv, &md->m);
+    pthread_mutex_unlock(&md->m);
     free(md->bg);
     pthread_mutex_destroy(&md->m);
     pthread_cond_destroy(&md->cv);
@@ -1775,8 +2027,9 @@ static int his_ivs_create_channel(void *vctx, int chn, void *algo)
     (void)chn;
     if (!algo)
         return RSS_ERR_INVAL;
+    pthread_mutex_lock(&ctx->lock);
     ctx->md = algo;
-    ctx->md->ctx = ctx;
+    pthread_mutex_unlock(&ctx->lock);
     return RSS_OK;
 }
 
@@ -1785,30 +2038,40 @@ static int his_ivs_destroy_channel(void *vctx, int chn)
     rss_hal_ctx_t *ctx = vctx;
 
     (void)chn;
+    pthread_mutex_lock(&ctx->lock);
+    if (ctx->md)
+        md_stop(ctx->md);
     ctx->md = NULL;
+    pthread_mutex_unlock(&ctx->lock);
     return RSS_OK;
 }
 
 static int his_ivs_register(void *vctx, int grp, int chn)
 {
     rss_hal_ctx_t *ctx = vctx;
-    struct his_md *md = ctx->md;
+    struct his_md *md;
+    int ret = RSS_OK;
 
     (void)grp;
     (void)chn;
-    if (!md)
+    pthread_mutex_lock(&ctx->lock);
+    md = ctx->md;
+    if (!md) {
+        pthread_mutex_unlock(&ctx->lock);
         return RSS_ERR_INVAL;
+    }
     md->vchn = -1;
     for (int i = 0; i < HIS_VID_CHN; i++) {
-        if (ctx->chn[i].open && !ctx->chn[i].jpeg && (int)ctx->chn[i].cfg.width == md->p.width &&
+        if (ctx->chn[i].open && (int)ctx->chn[i].cfg.width == md->p.width &&
             (int)ctx->chn[i].cfg.height == md->p.height)
             md->vchn = i;
     }
     if (md->vchn < 0) {
         LOG_ERR("motion: no video stream of %dx%d", md->p.width, md->p.height);
-        return RSS_ERR_NOENT;
+        ret = RSS_ERR_NOENT;
     }
-    return RSS_OK;
+    pthread_mutex_unlock(&ctx->lock);
+    return ret;
 }
 
 static int his_ivs_unregister(void *vctx, int chn)
@@ -1821,51 +2084,68 @@ static int his_ivs_unregister(void *vctx, int chn)
 static int his_ivs_start(void *vctx, int chn)
 {
     rss_hal_ctx_t *ctx = vctx;
-    struct his_md *md = ctx->md;
+    struct his_md *md;
     ot_vpss_chn_attr va;
+    int ret = RSS_ERR_IO;
 
     (void)chn;
-    if (!md || md->vchn < 0)
-        return RSS_ERR_INVAL;
-    if (md->run)
-        return RSS_OK;
-    MPI_CHECK(p_ss_mpi_vpss_get_chn_attr(HIS_VPSS_GRP, md->vchn, &va));
+    pthread_mutex_lock(&ctx->lock);
+    md = ctx->md;
+    if (!md || md->vchn < 0) {
+        ret = RSS_ERR_INVAL;
+        goto out;
+    }
+    if (md->run) {
+        ret = RSS_OK;
+        goto out;
+    }
+    if (p_ss_mpi_vpss_get_chn_attr(HIS_VPSS_GRP, md->vchn, &va) != TD_SUCCESS) {
+        LOG_ERR("motion: vpss get chn attr failed");
+        goto out;
+    }
     if (va.depth < 1) {
+        md->old_depth = va.depth;
         va.depth = 1;
-        MPI_CHECK(p_ss_mpi_vpss_set_chn_attr(HIS_VPSS_GRP, md->vchn, &va));
+        if (p_ss_mpi_vpss_set_chn_attr(HIS_VPSS_GRP, md->vchn, &va) != TD_SUCCESS) {
+            LOG_ERR("motion: vpss set chn depth failed");
+            goto out;
+        }
+        md->depth_set = true;
     }
     md->run = true;
     if (pthread_create(&md->thr, NULL, md_thread, md) != 0) {
         md->run = false;
-        return RSS_ERR_IO;
+        goto out;
     }
-    return RSS_OK;
+    ret = RSS_OK;
+out:
+    pthread_mutex_unlock(&ctx->lock);
+    return ret;
 }
 
 static int his_ivs_stop(void *vctx, int chn)
 {
     rss_hal_ctx_t *ctx = vctx;
-    struct his_md *md = ctx->md;
 
     (void)chn;
-    if (!md || !md->run)
-        return RSS_OK;
-    md->run = false;
-    pthread_join(md->thr, NULL);
+    pthread_mutex_lock(&ctx->lock);
+    if (ctx->md)
+        md_stop(ctx->md);
+    pthread_mutex_unlock(&ctx->lock);
     return RSS_OK;
 }
 
 static int his_ivs_poll_result(void *vctx, int chn, uint32_t timeout_ms)
 {
-    rss_hal_ctx_t *ctx = vctx;
-    struct his_md *md = ctx->md;
+    struct his_md *md = md_acquire(vctx);
     struct timespec ts;
+    bool have;
     int r = 0;
 
     (void)chn;
     if (!md)
         return RSS_ERR_INVAL;
-    clock_gettime(CLOCK_REALTIME, &ts);
+    clock_gettime(CLOCK_MONOTONIC, &ts);
     ts.tv_sec += timeout_ms / 1000;
     ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
     if (ts.tv_nsec >= 1000000000L) {
@@ -1873,60 +2153,82 @@ static int his_ivs_poll_result(void *vctx, int chn, uint32_t timeout_ms)
         ts.tv_nsec -= 1000000000L;
     }
     pthread_mutex_lock(&md->m);
-    while (!md->have_res && r == 0)
+    while (!md->have_res && !md->closing && r == 0)
         r = pthread_cond_timedwait(&md->cv, &md->m, &ts);
+    have = md->have_res;
     pthread_mutex_unlock(&md->m);
-    return md->have_res ? RSS_OK : RSS_ERR_TIMEOUT;
+    md_put(md);
+    return have ? RSS_OK : RSS_ERR_TIMEOUT;
 }
 
+/* Hands out a copy, so no lock is held between get_result and release_result. */
 static int his_ivs_get_result(void *vctx, int chn, void **result)
 {
-    rss_hal_ctx_t *ctx = vctx;
-    struct his_md *md = ctx->md;
+    struct his_md *md = md_acquire(vctx);
 
     (void)chn;
-    if (!md || !result)
+    if (!md)
         return RSS_ERR_INVAL;
+    if (!result) {
+        md_put(md);
+        return RSS_ERR_INVAL;
+    }
     pthread_mutex_lock(&md->m);
-    *result = &md->res; /* held until release_result */
+    md->snap = md->res;
+    pthread_mutex_unlock(&md->m);
+    *result = &md->snap;
+    md_put(md);
     return RSS_OK;
 }
 
 static int his_ivs_release_result(void *vctx, int chn, void *result)
 {
-    rss_hal_ctx_t *ctx = vctx;
-    struct his_md *md = ctx->md;
+    struct his_md *md = md_acquire(vctx);
 
     (void)chn;
     (void)result;
     if (!md)
         return RSS_ERR_INVAL;
+    pthread_mutex_lock(&md->m);
     md->have_res = false;
     pthread_mutex_unlock(&md->m);
+    md_put(md);
     return RSS_OK;
 }
 
 static int his_ivs_get_param(void *vctx, int chn, void *param)
 {
-    rss_hal_ctx_t *ctx = vctx;
+    struct his_md *md = md_acquire(vctx);
 
     (void)chn;
-    if (!ctx->md || !param)
+    if (!md)
         return RSS_ERR_INVAL;
-    *(rss_ivs_move_param_t *)param = ctx->md->p;
+    if (!param) {
+        md_put(md);
+        return RSS_ERR_INVAL;
+    }
+    pthread_mutex_lock(&md->m);
+    *(rss_ivs_move_param_t *)param = md->p;
+    pthread_mutex_unlock(&md->m);
+    md_put(md);
     return RSS_OK;
 }
 
 static int his_ivs_set_param(void *vctx, int chn, void *param)
 {
-    rss_hal_ctx_t *ctx = vctx;
+    const rss_ivs_move_param_t *np = param;
+    struct his_md *md;
 
     (void)chn;
-    if (!ctx->md || !param)
+    if (!np || np->width <= 0 || np->height <= 0) /* md_process divides by them */
         return RSS_ERR_INVAL;
-    pthread_mutex_lock(&ctx->md->m);
-    ctx->md->p = *(rss_ivs_move_param_t *)param;
-    pthread_mutex_unlock(&ctx->md->m);
+    md = md_acquire(vctx);
+    if (!md)
+        return RSS_ERR_INVAL;
+    pthread_mutex_lock(&md->m);
+    md->p = *np;
+    pthread_mutex_unlock(&md->m);
+    md_put(md);
     return RSS_OK;
 }
 
@@ -1935,11 +2237,16 @@ static int his_ivs_set_param(void *vctx, int chn, void *param)
  * own process and never calls init, so the audio part loads the MPI set and the
  * audio libraries itself. The kernel side is open_aio, open_ai, open_ao and
  * open_acodec (S30hisilicon-mpp).
- * The speaker amp has an enable line: stock hw.cfg speak_gpio = 12,0,0,1 (pin 12,
- * set high at init). High turns the amp on (heard on the HQ-X06: a tone with
- * gpio 12 low is silent). It goes high when AO starts and low when AO stops.
+ * The state is in ctx->au. rad drives AO from its own thread while its control
+ * thread can deinit, so au.lock orders the enable, disable and send calls.
+ *
+ * Some boards have an enable line for the speaker amp. Which gpio and which
+ * level is board data, read once in ao_init from /etc/hisi-board.conf:
+ *   spk_gpio=<n>         sysfs gpio number of the amp enable (no line when absent)
+ *   spk_active_low=<0|1> 1 when the amp is on at level 0
  * RSS_HISI_SPK_GPIO and RSS_HISI_SPK_ON (the level that turns it on) override
- * it; RSS_HISI_SPK_GPIO=-1 leaves the line alone.
+ * the file; RSS_HISI_SPK_GPIO=-1 leaves the line alone. The amp goes on when AO
+ * starts and off when AO stops.
  */
 #define AUDIO_FUNCS(X)                                                                             \
     X(ss_mpi_audio_init, td_s32, (td_void))                                                        \
@@ -1948,7 +2255,8 @@ static int his_ivs_set_param(void *vctx, int chn, void *param)
     X(ss_mpi_ai_disable, td_s32, (ot_audio_dev))                                                   \
     X(ss_mpi_ai_enable_chn, td_s32, (ot_audio_dev, ot_ai_chn))                                     \
     X(ss_mpi_ai_disable_chn, td_s32, (ot_audio_dev, ot_ai_chn))                                    \
-    X(ss_mpi_ai_get_frame, td_s32, (ot_audio_dev, ot_ai_chn, ot_audio_frame *, ot_aec_frame *, td_s32)) \
+    X(ss_mpi_ai_get_frame, td_s32,                                                                 \
+      (ot_audio_dev, ot_ai_chn, ot_audio_frame *, ot_aec_frame *, td_s32))                         \
     X(ss_mpi_ai_release_frame, td_s32,                                                             \
       (ot_audio_dev, ot_ai_chn, const ot_audio_frame *, const ot_aec_frame *))                     \
     X(ss_mpi_ao_set_pub_attr, td_s32, (ot_audio_dev, const ot_aio_attr *))                         \
@@ -1957,7 +2265,6 @@ static int his_ivs_set_param(void *vctx, int chn, void *param)
     X(ss_mpi_ao_enable_chn, td_s32, (ot_audio_dev, ot_ao_chn))                                     \
     X(ss_mpi_ao_disable_chn, td_s32, (ot_audio_dev, ot_ao_chn))                                    \
     X(ss_mpi_ao_send_frame, td_s32, (ot_audio_dev, ot_ao_chn, const ot_audio_frame *, td_s32))     \
-    X(ss_mpi_ao_set_volume, td_s32, (ot_audio_dev, td_s32))                                        \
     X(ss_mpi_ao_set_mute, td_s32, (ot_audio_dev, td_bool, const ot_audio_fade *))                  \
     X(ss_mpi_ao_clr_chn_buf, td_s32, (ot_audio_dev, ot_ao_chn))
 
@@ -1965,14 +2272,10 @@ static int his_ivs_set_param(void *vctx, int chn, void *param)
 AUDIO_FUNCS(X)
 #undef X
 
+/* The vendor libraries are loaded once per process, so this is not per ctx. */
 static const char *const audio_libs[] = {"libvoice_engine.so", "libdnvqe.so", "libupvqe.so",
                                          "libss_mpi_audio.so"};
 static bool audio_loaded;
-static int acodec_fd = -1;
-static int ai_vol = 60, ao_vol = 80;
-static bool ai_on, ao_on, audio_sys;
-static ot_audio_frame ai_fr;
-static ot_aec_frame ai_aec;
 
 static int audio_load(void)
 {
@@ -1988,11 +2291,9 @@ static int audio_load(void)
     }
 #define X(name, ret, args)                                                                         \
     do {                                                                                           \
-        *(void **)(&p_##name) = dlsym(RTLD_DEFAULT, #name);                                        \
-        if (!p_##name) {                                                                           \
-            LOG_ERR("missing vendor symbol %s", #name);                                            \
+        *(void **)(&p_##name) = resolve(#name);                                                    \
+        if (!p_##name)                                                                             \
             return RSS_ERR_IO;                                                                     \
-        }                                                                                          \
     } while (0);
     AUDIO_FUNCS(X)
 #undef X
@@ -2000,16 +2301,45 @@ static int audio_load(void)
     return RSS_OK;
 }
 
-static void acodec_ioctl(unsigned long req, const void *arg, const char *what)
+static int acodec_ioctl(rss_hal_ctx_t *ctx, unsigned long req, const void *arg, const char *what)
 {
-    if (acodec_fd >= 0 && ioctl(acodec_fd, req, arg) != 0)
+    if (ctx->au.acodec_fd < 0)
+        return RSS_ERR_IO;
+    if (ioctl(ctx->au.acodec_fd, req, arg) != 0) {
         LOG_WARN("acodec %s failed", what);
+        return RSS_ERR_IO;
+    }
+    return RSS_OK;
 }
 
-static void spk_amp(bool on)
+/* Board data for the speaker amp, see the comment above. */
+static void spk_load(rss_hal_ctx_t *ctx)
 {
+    FILE *f = fopen(HIS_BOARD_CONF, "r");
     const char *g = getenv("RSS_HISI_SPK_GPIO"), *l = getenv("RSS_HISI_SPK_ON");
-    int pin = g ? atoi(g) : 12, lvl_on = l ? atoi(l) : 1;
+    char line[64];
+    int v;
+
+    ctx->au.spk_gpio = -1;
+    ctx->au.spk_active_low = false;
+    if (f) {
+        while (fgets(line, sizeof(line), f)) {
+            if (sscanf(line, "spk_gpio=%d", &v) == 1)
+                ctx->au.spk_gpio = v;
+            else if (sscanf(line, "spk_active_low=%d", &v) == 1)
+                ctx->au.spk_active_low = v != 0;
+        }
+        fclose(f);
+    }
+    if (g)
+        ctx->au.spk_gpio = atoi(g);
+    if (l)
+        ctx->au.spk_active_low = !atoi(l);
+}
+
+static void spk_amp(rss_hal_ctx_t *ctx, bool on)
+{
+    int pin = ctx->au.spk_gpio;
     char path[64];
     FILE *f;
 
@@ -2035,10 +2365,11 @@ static void spk_amp(bool on)
         LOG_WARN("speaker amp gpio %d: %s", pin, strerror(errno));
         return;
     }
-    fprintf(f, "%d", on ? lvl_on : !lvl_on);
+    fprintf(f, "%d", on != ctx->au.spk_active_low);
     fclose(f);
 }
 
+/* 8000 and 16000 Hz are the rates with a valid default frame size (rate / 50 points). */
 static ot_audio_sample_rate his_rate(int r)
 {
     switch (r) {
@@ -2046,10 +2377,6 @@ static ot_audio_sample_rate his_rate(int r)
         return OT_AUDIO_SAMPLE_RATE_8000;
     case 16000:
         return OT_AUDIO_SAMPLE_RATE_16000;
-    case 32000:
-        return OT_AUDIO_SAMPLE_RATE_32000;
-    case 48000:
-        return OT_AUDIO_SAMPLE_RATE_48000;
     default:
         return OT_AUDIO_SAMPLE_RATE_BUTT;
     }
@@ -2057,39 +2384,28 @@ static ot_audio_sample_rate his_rate(int r)
 
 static unsigned his_codec_fs(int r)
 {
-    switch (r) {
-    case 8000:
-        return OT_ACODEC_FS_8000;
-    case 32000:
-        return OT_ACODEC_FS_32000;
-    case 48000:
-        return OT_ACODEC_FS_48000;
-    default:
-        return OT_ACODEC_FS_16000;
-    }
+    return r == 8000 ? OT_ACODEC_FS_8000 : OT_ACODEC_FS_16000;
 }
 
-static int audio_common(const rss_audio_config_t *cfg, ot_aio_attr *a)
+static int audio_common(rss_hal_ctx_t *ctx, const rss_audio_config_t *cfg, ot_aio_attr *a)
 {
     int spf = cfg->samples_per_frame > 0 ? cfg->samples_per_frame : (int)cfg->sample_rate / 50;
+    unsigned fs;
 
-    if (audio_load() != RSS_OK)
-        return RSS_ERR_IO;
     if (his_rate(cfg->sample_rate) == OT_AUDIO_SAMPLE_RATE_BUTT)
         return RSS_ERR_NOTSUP;
-    if (!audio_sys) {
+    if (audio_load() != RSS_OK)
+        return RSS_ERR_IO;
+    if (!ctx->au.sys) {
         /* idempotent in a second process: rvd owns the video side */
         p_ss_mpi_sys_init();
         p_ss_mpi_audio_init();
-        audio_sys = true;
+        ctx->au.sys = true;
     }
-    if (acodec_fd < 0)
-        acodec_fd = open("/dev/acodec", O_RDWR | O_CLOEXEC);
-    {
-        unsigned fs = his_codec_fs(cfg->sample_rate);
-
-        acodec_ioctl(OT_ACODEC_SET_I2S1_FS, &fs, "set fs");
-    }
+    if (ctx->au.acodec_fd < 0)
+        ctx->au.acodec_fd = open("/dev/acodec", O_RDWR | O_CLOEXEC);
+    fs = his_codec_fs(cfg->sample_rate);
+    acodec_ioctl(ctx, OT_ACODEC_SET_I2S1_FS, &fs, "set fs");
     memset(a, 0, sizeof(*a));
     a->sample_rate = his_rate(cfg->sample_rate);
     a->bit_width = OT_AUDIO_BIT_WIDTH_16;
@@ -2105,66 +2421,83 @@ static int audio_common(const rss_audio_config_t *cfg, ot_aio_attr *a)
 
 static int his_audio_init(void *vctx, const rss_audio_config_t *cfg)
 {
+    rss_hal_ctx_t *ctx = vctx;
     ot_aio_attr a;
+    unsigned off = 0, on = 1, mix = OT_ACODEC_MIXER_IN0;
     int ret;
 
-    (void)vctx;
-    if (!cfg)
+    if (!ctx || !cfg)
         return RSS_ERR_INVAL;
-    if (ai_on)
+    pthread_mutex_lock(&ctx->au.lock);
+    if (ctx->au.ai_on) {
+        pthread_mutex_unlock(&ctx->au.lock);
         return RSS_OK;
-    if ((ret = audio_common(cfg, &a)) != RSS_OK)
-        return ret;
-    {
-        unsigned off = 0, on = 1, mix = OT_ACODEC_MIXER_IN0;
-
-        acodec_ioctl(OT_ACODEC_SET_MIXER_MIC, &mix, "mixer mic");
-        acodec_ioctl(OT_ACODEC_ENABLE_BOOSTL, &on, "boost");
-        acodec_ioctl(OT_ACODEC_SET_MICL_MUTE, &off, "mic mute");
     }
-    MPI_CHECK(p_ss_mpi_ai_set_pub_attr(0, &a));
-    MPI_CHECK(p_ss_mpi_ai_enable(0));
-    if (p_ss_mpi_ai_enable_chn(0, 0) != TD_SUCCESS) {
-        p_ss_mpi_ai_disable(0);
-        return RSS_ERR_IO;
+    ret = audio_common(ctx, cfg, &a);
+    if (ret == RSS_OK) {
+        acodec_ioctl(ctx, OT_ACODEC_SET_MIXER_MIC, &mix, "mixer mic");
+        acodec_ioctl(ctx, OT_ACODEC_ENABLE_BOOSTL, &on, "boost");
+        acodec_ioctl(ctx, OT_ACODEC_SET_MICL_MUTE, &off, "mic mute");
+        if (p_ss_mpi_ai_set_pub_attr(0, &a) != TD_SUCCESS || p_ss_mpi_ai_enable(0) != TD_SUCCESS) {
+            LOG_ERR("ai enable failed");
+            ret = RSS_ERR_IO;
+        } else if (p_ss_mpi_ai_enable_chn(0, 0) != TD_SUCCESS) {
+            LOG_ERR("ai enable chn failed");
+            p_ss_mpi_ai_disable(0);
+            ret = RSS_ERR_IO;
+        } else {
+            ctx->au.ai_on = true;
+        }
     }
-    ai_on = true;
-    return RSS_OK;
+    pthread_mutex_unlock(&ctx->au.lock);
+    return ret;
 }
 
 static int his_audio_deinit(void *vctx)
 {
-    (void)vctx;
-    if (!ai_on)
-        return RSS_OK;
-    p_ss_mpi_ai_disable_chn(0, 0);
-    p_ss_mpi_ai_disable(0);
-    ai_on = false;
+    rss_hal_ctx_t *ctx = vctx;
+
+    if (!ctx)
+        return RSS_ERR_INVAL;
+    pthread_mutex_lock(&ctx->au.lock);
+    if (ctx->au.ai_on) {
+        p_ss_mpi_ai_disable_chn(0, 0);
+        p_ss_mpi_ai_disable(0);
+        ctx->au.ai_on = false;
+    }
+    pthread_mutex_unlock(&ctx->au.lock);
     return RSS_OK;
 }
 
-/* rad's AI volume: -30..120, 60 = unity. The codec input volume is 0..0x7f. */
+/*
+ * rad's AI volume: -30..120, 60 = unity. Mapped onto the codec input volume.
+ * shortcut: ot_acodec.h gives no range for OT_ACODEC_SET_INPUT_VOLUME; 0..0x7f is
+ * assumed, not measured. Check it on a board before relying on the scale.
+ */
 static int his_audio_set_volume(void *vctx, int dev, int chn, int vol)
 {
+    rss_hal_ctx_t *ctx = vctx;
     unsigned v;
 
-    (void)vctx;
     (void)dev;
     (void)chn;
-    ai_vol = vol < -30 ? -30 : vol > 120 ? 120 : vol;
-    v = (unsigned)((ai_vol + 30) * 0x7f / 150);
-    acodec_ioctl(OT_ACODEC_SET_INPUT_VOLUME, &v, "input volume");
+    if (!ctx)
+        return RSS_ERR_INVAL;
+    ctx->au.ai_vol = vol < -30 ? -30 : vol > 120 ? 120 : vol;
+    v = (unsigned)((ctx->au.ai_vol + 30) * 0x7f / 150);
+    acodec_ioctl(ctx, OT_ACODEC_SET_INPUT_VOLUME, &v, "input volume");
     return RSS_OK;
 }
 
 static int his_audio_get_volume(void *vctx, int dev, int chn, int *vol)
 {
-    (void)vctx;
+    rss_hal_ctx_t *ctx = vctx;
+
     (void)dev;
     (void)chn;
-    if (!vol)
+    if (!ctx || !vol)
         return RSS_ERR_INVAL;
-    *vol = ai_vol;
+    *vol = ctx->au.ai_vol;
     return RSS_OK;
 }
 
@@ -2172,114 +2505,149 @@ static int his_audio_set_gain(void *vctx, int dev, int chn, int gain)
 {
     unsigned g = gain < 0 ? 0 : gain > 31 ? 31 : (unsigned)gain;
 
-    (void)vctx;
     (void)dev;
     (void)chn;
-    acodec_ioctl(OT_ACODEC_SET_GAIN_MICL, &g, "mic gain");
+    if (!vctx)
+        return RSS_ERR_INVAL;
+    acodec_ioctl(vctx, OT_ACODEC_SET_GAIN_MICL, &g, "mic gain");
     return RSS_OK;
+}
+
+/* Mic mute: the left mic channel of the codec, the one the board uses. */
+static int his_audio_set_mute(void *vctx, int dev, int chn, int mute)
+{
+    unsigned m = mute ? 1 : 0;
+
+    (void)dev;
+    (void)chn;
+    if (!vctx)
+        return RSS_ERR_INVAL;
+    return acodec_ioctl(vctx, OT_ACODEC_SET_MICL_MUTE, &m, "mic mute");
 }
 
 static int his_audio_read_frame(void *vctx, int dev, int chn, rss_audio_frame_t *frame, bool block)
 {
+    rss_hal_ctx_t *ctx = vctx;
     td_s32 r;
 
-    (void)vctx;
     (void)dev;
     (void)chn;
-    if (!ai_on || !frame)
+    if (!ctx || !ctx->au.ai_on || !frame)
         return RSS_ERR_INVAL;
-    memset(&ai_fr, 0, sizeof(ai_fr));
-    memset(&ai_aec, 0, sizeof(ai_aec));
-    r = p_ss_mpi_ai_get_frame(0, 0, &ai_fr, &ai_aec, block ? 1000 : 0);
-    if (r != TD_SUCCESS)
-        return RSS_ERR_TIMEOUT;
-    frame->data = (const int16_t *)ai_fr.virt_addr[0];
-    frame->length = ai_fr.len;
-    frame->timestamp = (int64_t)ai_fr.time_stamp;
-    frame->seq = ai_fr.seq;
-    frame->_priv = &ai_fr;
+    memset(&ctx->au.ai_fr, 0, sizeof(ctx->au.ai_fr));
+    memset(&ctx->au.ai_aec, 0, sizeof(ctx->au.ai_aec));
+    r = p_ss_mpi_ai_get_frame(0, 0, &ctx->au.ai_fr, &ctx->au.ai_aec, block ? 1000 : 0);
+    if (r != TD_SUCCESS) {
+        if (r == (td_s32)OT_ERR_AI_BUF_EMPTY) /* nothing arrived in time */
+            return RSS_ERR_TIMEOUT;
+        LOG_ERR("ai get frame failed: 0x%08x", (unsigned)r);
+        return RSS_ERR_IO;
+    }
+    frame->data = (const int16_t *)ctx->au.ai_fr.virt_addr[0];
+    frame->length = ctx->au.ai_fr.len;
+    /* the raw MPP clock, not CLOCK_MONOTONIC like the video timestamps; rad ignores it */
+    frame->timestamp = (int64_t)ctx->au.ai_fr.time_stamp;
+    frame->seq = ctx->au.ai_fr.seq;
+    frame->_priv = &ctx->au.ai_fr;
     return RSS_OK;
 }
 
 static int his_audio_release_frame(void *vctx, int dev, int chn, rss_audio_frame_t *frame)
 {
-    (void)vctx;
+    rss_hal_ctx_t *ctx = vctx;
+
     (void)dev;
     (void)chn;
     (void)frame;
-    if (!ai_on)
+    if (!ctx || !ctx->au.ai_on)
         return RSS_ERR_INVAL;
-    p_ss_mpi_ai_release_frame(0, 0, &ai_fr, &ai_aec);
+    p_ss_mpi_ai_release_frame(0, 0, &ctx->au.ai_fr, &ctx->au.ai_aec);
     return RSS_OK;
 }
 
 /* rad's AO volume: 0..100. The DAC volume is 0x7e (quiet) .. 0 (loud), 0x7f mutes. */
-static void ao_apply_volume(void)
+static void ao_apply_volume(rss_hal_ctx_t *ctx)
 {
-    ot_acodec_volume_ctrl vc = {.volume_ctrl = (td_u32)((100 - ao_vol) * 0x7e / 100),
-                                .volume_ctrl_mute = ao_vol <= 0};
+    ot_acodec_volume_ctrl vc = {.volume_ctrl = (td_u32)((100 - ctx->au.ao_vol) * 0x7e / 100),
+                                .volume_ctrl_mute = ctx->au.ao_vol <= 0};
 
-    acodec_ioctl(OT_ACODEC_SET_DACL_VOLUME, &vc, "dacl volume");
-    acodec_ioctl(OT_ACODEC_SET_DACR_VOLUME, &vc, "dacr volume");
+    acodec_ioctl(ctx, OT_ACODEC_SET_DACL_VOLUME, &vc, "dacl volume");
+    acodec_ioctl(ctx, OT_ACODEC_SET_DACR_VOLUME, &vc, "dacr volume");
 }
 
 static int his_ao_init(void *vctx, const rss_audio_config_t *cfg)
 {
+    rss_hal_ctx_t *ctx = vctx;
     ot_aio_attr a;
+    unsigned off = 0;
     int ret;
 
-    (void)vctx;
-    if (!cfg)
+    if (!ctx || !cfg)
         return RSS_ERR_INVAL;
-    if (ao_on)
+    pthread_mutex_lock(&ctx->au.lock);
+    if (ctx->au.ao_on) {
+        pthread_mutex_unlock(&ctx->au.lock);
         return RSS_OK;
-    if ((ret = audio_common(cfg, &a)) != RSS_OK)
-        return ret;
-    MPI_CHECK(p_ss_mpi_ao_set_pub_attr(0, &a));
-    MPI_CHECK(p_ss_mpi_ao_enable(0));
-    if (p_ss_mpi_ao_enable_chn(0, 0) != TD_SUCCESS) {
-        p_ss_mpi_ao_disable(0);
-        return RSS_ERR_IO;
     }
-    p_ss_mpi_ao_set_mute(0, TD_FALSE, NULL);
-    {
-        unsigned off = 0;
-
-        acodec_ioctl(OT_ACODEC_SET_PD_DACL, &off, "dacl power");
-        acodec_ioctl(OT_ACODEC_SET_DACL_MUTE, &off, "dacl mute");
+    ret = audio_common(ctx, cfg, &a);
+    if (ret == RSS_OK) {
+        if (p_ss_mpi_ao_set_pub_attr(0, &a) != TD_SUCCESS || p_ss_mpi_ao_enable(0) != TD_SUCCESS) {
+            LOG_ERR("ao enable failed");
+            ret = RSS_ERR_IO;
+        } else if (p_ss_mpi_ao_enable_chn(0, 0) != TD_SUCCESS) {
+            LOG_ERR("ao enable chn failed");
+            p_ss_mpi_ao_disable(0);
+            ret = RSS_ERR_IO;
+        }
     }
-    ao_apply_volume();
-    spk_amp(true);
-    ao_on = true;
-    return RSS_OK;
+    if (ret == RSS_OK) {
+        p_ss_mpi_ao_set_mute(0, TD_FALSE, NULL);
+        acodec_ioctl(ctx, OT_ACODEC_SET_PD_DACL, &off, "dacl power");
+        acodec_ioctl(ctx, OT_ACODEC_SET_DACL_MUTE, &off, "dacl mute");
+        ao_apply_volume(ctx);
+        spk_load(ctx);
+        spk_amp(ctx, true);
+        ctx->au.ao_on = true;
+    }
+    pthread_mutex_unlock(&ctx->au.lock);
+    return ret;
 }
 
 static int his_ao_deinit(void *vctx)
 {
-    (void)vctx;
-    if (!ao_on)
-        return RSS_OK;
-    spk_amp(false);
-    p_ss_mpi_ao_disable_chn(0, 0);
-    p_ss_mpi_ao_disable(0);
-    ao_on = false;
+    rss_hal_ctx_t *ctx = vctx;
+
+    if (!ctx)
+        return RSS_ERR_INVAL;
+    pthread_mutex_lock(&ctx->au.lock);
+    if (ctx->au.ao_on) {
+        spk_amp(ctx, false);
+        p_ss_mpi_ao_disable_chn(0, 0);
+        p_ss_mpi_ao_disable(0);
+        ctx->au.ao_on = false;
+    }
+    pthread_mutex_unlock(&ctx->au.lock);
     return RSS_OK;
 }
 
 static int his_ao_set_volume(void *vctx, int vol)
 {
-    (void)vctx;
-    ao_vol = vol < 0 ? 0 : vol > 100 ? 100 : vol;
-    ao_apply_volume();
+    rss_hal_ctx_t *ctx = vctx;
+
+    if (!ctx)
+        return RSS_ERR_INVAL;
+    ctx->au.ao_vol = vol < 0 ? 0 : vol > 100 ? 100 : vol;
+    ao_apply_volume(ctx);
     return RSS_OK;
 }
 
 static int his_ao_get_volume(void *vctx, int *vol)
 {
-    (void)vctx;
-    if (!vol)
+    rss_hal_ctx_t *ctx = vctx;
+
+    if (!ctx || !vol)
         return RSS_ERR_INVAL;
-    *vol = ao_vol;
+    *vol = ctx->au.ao_vol;
     return RSS_OK;
 }
 
@@ -2292,35 +2660,55 @@ static int his_ao_set_gain(void *vctx, int gain)
 
 static int his_ao_send_frame(void *vctx, const int16_t *data, uint32_t len, bool block)
 {
+    rss_hal_ctx_t *ctx = vctx;
     ot_audio_frame fr;
+    int ret;
 
-    (void)vctx;
-    if (!ao_on || !data)
+    if (!ctx || !data)
         return RSS_ERR_INVAL;
     memset(&fr, 0, sizeof(fr));
     fr.bit_width = OT_AUDIO_BIT_WIDTH_16;
     fr.snd_mode = OT_AUDIO_SOUND_MODE_MONO;
     fr.virt_addr[0] = (td_u8 *)data;
     fr.len = len;
-    return p_ss_mpi_ao_send_frame(0, 0, &fr, block ? 1000 : 0) == TD_SUCCESS ? RSS_OK : RSS_ERR_IO;
+    pthread_mutex_lock(&ctx->au.lock); /* deinit waits for a send in flight */
+    if (!ctx->au.ao_on)
+        ret = RSS_ERR_INVAL;
+    else
+        ret =
+            p_ss_mpi_ao_send_frame(0, 0, &fr, block ? 1000 : 0) == TD_SUCCESS ? RSS_OK : RSS_ERR_IO;
+    pthread_mutex_unlock(&ctx->au.lock);
+    return ret;
 }
 
 static int his_ao_clear_buf(void *vctx)
 {
-    (void)vctx;
-    if (!ao_on)
-        return RSS_ERR_INVAL;
-    p_ss_mpi_ao_clr_chn_buf(0, 0);
-    return RSS_OK;
+    rss_hal_ctx_t *ctx = vctx;
+    int ret = RSS_ERR_INVAL;
+
+    if (!ctx)
+        return ret;
+    pthread_mutex_lock(&ctx->au.lock);
+    if (ctx->au.ao_on) {
+        p_ss_mpi_ao_clr_chn_buf(0, 0);
+        ret = RSS_OK;
+    }
+    pthread_mutex_unlock(&ctx->au.lock);
+    return ret;
 }
 
 static int his_ao_set_mute(void *vctx, int mute)
 {
-    (void)vctx;
-    if (!ao_on)
+    rss_hal_ctx_t *ctx = vctx;
+    td_s32 r = TD_FAILURE;
+
+    if (!ctx)
         return RSS_ERR_INVAL;
-    MPI_CHECK(p_ss_mpi_ao_set_mute(0, mute ? TD_TRUE : TD_FALSE, NULL));
-    return RSS_OK;
+    pthread_mutex_lock(&ctx->au.lock);
+    if (ctx->au.ao_on)
+        r = p_ss_mpi_ao_set_mute(0, mute ? TD_TRUE : TD_FALSE, NULL);
+    pthread_mutex_unlock(&ctx->au.lock);
+    return r == TD_SUCCESS ? RSS_OK : RSS_ERR_IO;
 }
 
 static int his_enc_set_jpeg_qp(void *vctx, int chn, int qp)
@@ -2408,6 +2796,7 @@ static const rss_hal_ops_t his_ops = {
     .audio_set_volume = his_audio_set_volume,
     .audio_get_volume = his_audio_get_volume,
     .audio_set_gain = his_audio_set_gain,
+    .audio_set_mute = his_audio_set_mute,
     .audio_read_frame = his_audio_read_frame,
     .audio_release_frame = his_audio_release_frame,
     .ao_init = his_ao_init,
@@ -2438,6 +2827,11 @@ rss_hal_ctx_t *rss_hal_create_backend(const char *backend)
     if (!ctx)
         return NULL;
     pthread_mutex_init(&ctx->lock, NULL);
+    pthread_mutex_init(&ctx->au.lock, NULL);
+    ctx->au.acodec_fd = -1;
+    ctx->au.ai_vol = 60;
+    ctx->au.ao_vol = 80;
+    ctx->au.spk_gpio = -1;
     for (int i = 0; i < HIS_MAX_CHN; i++)
         ctx->chn[i].fd = -1;
     ctx->ops = &his_ops;
@@ -2467,6 +2861,9 @@ void rss_hal_destroy(rss_hal_ctx_t *ctx)
 {
     if (!ctx)
         return;
+    if (ctx->au.acodec_fd >= 0)
+        close(ctx->au.acodec_fd);
+    pthread_mutex_destroy(&ctx->au.lock);
     pthread_mutex_destroy(&ctx->lock);
     free(ctx);
 }
