@@ -34,7 +34,6 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
-#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -60,6 +59,7 @@
 #include "ot_sns_ctrl.h"
 #include "ot_mipi_rx.h"
 
+#include "hal_log.h"
 #include "raptor_hal.h"
 
 #define HIS_PLATFORM_NAME "HI3516CV6XX"
@@ -76,33 +76,6 @@
 #define HIS_MIPI_DEV "/dev/ot_mipi_rx"
 #define HIS_SNS_DIR "/usr/lib/sensors"
 #define HIS_BOARD_CONF "/etc/hisi-board.conf"
-
-/* ── log ── */
-
-static void hal_log_stderr(int level, const char *file, int line, const char *fmt, ...)
-    __attribute__((format(printf, 4, 5)));
-static rss_hal_log_func_t log_fn = hal_log_stderr;
-
-#define LOG_ERR(fmt, ...) log_fn(1, __FILE__, __LINE__, fmt, ##__VA_ARGS__)
-#define LOG_WARN(fmt, ...) log_fn(2, __FILE__, __LINE__, fmt, ##__VA_ARGS__)
-#define LOG_INFO(fmt, ...) log_fn(3, __FILE__, __LINE__, fmt, ##__VA_ARGS__)
-
-static void hal_log_stderr(int level, const char *file, int line, const char *fmt, ...)
-{
-    static const char *const tag[] = {"FATAL", "ERROR", "WARN", "INFO", "DEBUG"};
-    va_list ap;
-
-    fprintf(stderr, "[hal %s] %s:%d: ", tag[level < 0 || level > 4 ? 4 : level], file, line);
-    va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
-    va_end(ap);
-    fputc('\n', stderr);
-}
-
-void rss_hal_set_log_func(rss_hal_log_func_t func)
-{
-    log_fn = func ? func : hal_log_stderr;
-}
 
 /* ── vendor entry points, resolved at run time ── */
 
@@ -189,7 +162,7 @@ static void *resolve(const char *name)
     void *sym = dlsym(RTLD_DEFAULT, name);
 
     if (!sym)
-        LOG_ERR("missing vendor symbol %s", name);
+        HAL_LOG_ERR("missing vendor symbol %s", name);
     return sym;
 }
 
@@ -204,7 +177,7 @@ static int mpi_load(void)
      * the set and binds it together, with the symbols in the global scope.
      */
     if (!dlopen("libss_mpp_all.so", RTLD_NOW | RTLD_GLOBAL)) {
-        LOG_ERR("dlopen libss_mpp_all.so: %s", dlerror());
+        HAL_LOG_ERR("dlopen libss_mpp_all.so: %s", dlerror());
         return RSS_ERR_IO;
     }
 #define X(name, ret, args)                                                                         \
@@ -334,7 +307,7 @@ static his_chn_t *get_chn(rss_hal_ctx_t *ctx, int chn)
     do {                                                                                           \
         td_s32 _r = (call);                                                                        \
         if (_r != TD_SUCCESS) {                                                                    \
-            LOG_ERR("%s failed: 0x%08x", #call, (unsigned)_r);                                     \
+            HAL_LOG_ERR("%s failed: 0x%08x", #call, (unsigned)_r);                                 \
             return RSS_ERR_IO;                                                                     \
         }                                                                                          \
     } while (0)
@@ -353,7 +326,7 @@ static int mipi_start(const his_sensor_t *s)
     int ret = RSS_ERR_IO;
 
     if (fd < 0) {
-        LOG_ERR("open %s: %s", HIS_MIPI_DEV, strerror(errno));
+        HAL_LOG_ERR("open %s: %s", HIS_MIPI_DEV, strerror(errno));
         return RSS_ERR_IO;
     }
     memset(&attr, 0, sizeof(attr));
@@ -373,7 +346,7 @@ static int mipi_start(const his_sensor_t *s)
         ioctl(fd, OT_MIPI_RESET_MIPI, &dev) < 0 ||
         ioctl(fd, OT_MIPI_ENABLE_SENSOR_CLOCK, &clk) < 0 ||
         ioctl(fd, OT_MIPI_RESET_SENSOR, &rst) < 0 || ioctl(fd, OT_MIPI_SET_DEV_ATTR, &attr) < 0) {
-        LOG_ERR("mipi_rx setup: %s", strerror(errno));
+        HAL_LOG_ERR("mipi_rx setup: %s", strerror(errno));
         goto out;
     }
     if (s->ext_num) {
@@ -385,10 +358,10 @@ static int mipi_start(const his_sensor_t *s)
             ext.ext_data_type[i] = s->ext_type;
         }
         if (ioctl(fd, OT_MIPI_SET_EXT_DATA_TYPE, &ext) < 0)
-            LOG_WARN("mipi_rx ext data type: %s", strerror(errno));
+            HAL_LOG_WARN("mipi_rx ext data type: %s", strerror(errno));
     }
     if (ioctl(fd, OT_MIPI_UNRESET_MIPI, &dev) < 0 || ioctl(fd, OT_MIPI_UNRESET_SENSOR, &rst) < 0) {
-        LOG_ERR("mipi_rx unreset: %s", strerror(errno));
+        HAL_LOG_ERR("mipi_rx unreset: %s", strerror(errno));
         goto out;
     }
     ret = RSS_OK;
@@ -403,7 +376,7 @@ static void *isp_thread(void *arg)
 {
     (void)arg;
     if (p_ss_mpi_isp_run(HIS_PIPE) != TD_SUCCESS)
-        LOG_ERR("isp run ended with an error");
+        HAL_LOG_ERR("isp run ended with an error");
     return NULL;
 }
 
@@ -415,13 +388,13 @@ static int sensor_load(rss_hal_ctx_t *ctx)
     snprintf(path, sizeof(path), "%s/libsns_%s.so", dir ? dir : HIS_SNS_DIR, ctx->sns->name);
     ctx->sns_dl = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
     if (!ctx->sns_dl) {
-        LOG_ERR("dlopen %s: %s", path, dlerror());
+        HAL_LOG_ERR("dlopen %s: %s", path, dlerror());
         return RSS_ERR_IO;
     }
     snprintf(sym, sizeof(sym), "g_sns_%s_obj", ctx->sns->name);
     ctx->sns_obj = dlsym(ctx->sns_dl, sym);
     if (!ctx->sns_obj) {
-        LOG_ERR("%s: no %s", path, sym);
+        HAL_LOG_ERR("%s: no %s", path, sym);
         return RSS_ERR_IO;
     }
     return RSS_OK;
@@ -468,7 +441,7 @@ static int isp_start(rss_hal_ctx_t *ctx)
     MPI_CHECK(p_ss_mpi_isp_init(HIS_PIPE));
     ctx->isp_up = true;
     if (pthread_create(&ctx->isp_thr, NULL, isp_thread, NULL) != 0) {
-        LOG_ERR("isp thread: %s", strerror(errno));
+        HAL_LOG_ERR("isp thread: %s", strerror(errno));
         return RSS_ERR_IO;
     }
     ctx->isp_thr_on = true;
@@ -633,8 +606,8 @@ static int sys_up(rss_hal_ctx_t *ctx)
     memset(&vm, 0, sizeof(vm));
     vm.mode[HIS_PIPE] = OT_VI_ONLINE_VPSS_ONLINE; /* the other pipes allow only offline (0/1) */
     MPI_CHECK(p_ss_mpi_sys_set_vi_vpss_mode(&vm));
-    LOG_INFO("MPP up: VB %u x %llu bytes", vb.common_pool[0].blk_cnt,
-             (unsigned long long)vb.common_pool[0].blk_size);
+    HAL_LOG_INFO("MPP up: VB %u x %llu bytes", vb.common_pool[0].blk_cnt,
+                 (unsigned long long)vb.common_pool[0].blk_size);
     return RSS_OK;
 }
 
@@ -710,7 +683,7 @@ static int his_init(void *vctx, const rss_multi_sensor_config_t *multi_cfg)
             ctx->sns = &his_sensors[i];
     }
     if (!ctx->sns) {
-        LOG_ERR("sensor %s has no row in his_sensors", name);
+        HAL_LOG_ERR("sensor %s has no row in his_sensors", name);
         goto fail;
     }
     ctx->i2c_bus = sc ? sc->i2c_adapter : 0;
@@ -765,7 +738,7 @@ static void chn_destroy_locked(rss_hal_ctx_t *ctx, int i)
     p_ss_mpi_sys_unbind(&src, &dst);
     r = p_ss_mpi_venc_destroy_chn(i);
     if (r != TD_SUCCESS)
-        LOG_ERR("venc destroy chn %d failed: 0x%08x", i, (unsigned)r);
+        HAL_LOG_ERR("venc destroy chn %d failed: 0x%08x", i, (unsigned)r);
     if (!c->jpeg)
         p_ss_mpi_vpss_disable_chn(HIS_VPSS_GRP, i);
     free(c->jbuf);
@@ -905,7 +878,7 @@ static void osd_jpeg_attach(rss_hal_ctx_t *ctx, int jchn, int vsrc)
         if (p_ss_mpi_rgn_attach_to_chn(h, &chn, &ca) == TD_SUCCESS)
             o->jchn = jchn + 1;
         else
-            LOG_WARN("jpeg chn %d: osd region %d not attached", jchn, h);
+            HAL_LOG_WARN("jpeg chn %d: osd region %d not attached", jchn, h);
     }
 }
 
@@ -947,8 +920,8 @@ static int his_jpeg_create(rss_hal_ctx_t *ctx, int chn, const rss_video_config_t
             vsrc = i;
     }
     if (vsrc < 0) {
-        LOG_ERR("jpeg chn %d: no video stream of %ux%u to take frames from", chn, cfg->width,
-                cfg->height);
+        HAL_LOG_ERR("jpeg chn %d: no video stream of %ux%u to take frames from", chn, cfg->width,
+                    cfg->height);
         ret = RSS_ERR_NOENT;
         goto out;
     }
@@ -964,14 +937,14 @@ static int his_jpeg_create(rss_hal_ctx_t *ctx, int chn, const rss_video_config_t
     ea.venc_attr.is_by_frame = TD_TRUE;
     ea.venc_attr.jpeg_attr.recv_mode = OT_VENC_PIC_RECV_SINGLE;
     if (p_ss_mpi_venc_create_chn(chn, &ea) != TD_SUCCESS) {
-        LOG_ERR("venc create jpeg chn %d failed", chn);
+        HAL_LOG_ERR("venc create jpeg chn %d failed", chn);
         goto out;
     }
     memset(&jp, 0, sizeof(jp));
     if (p_ss_mpi_venc_get_jpeg_param(chn, &jp) == TD_SUCCESS) {
         jp.qfactor = cfg->init_qp > 0 && cfg->init_qp < 100 ? (uint32_t)cfg->init_qp : 75;
         if (p_ss_mpi_venc_set_jpeg_param(chn, &jp) != TD_SUCCESS)
-            LOG_WARN("jpeg chn %d: qfactor %u not set", chn, jp.qfactor);
+            HAL_LOG_WARN("jpeg chn %d: qfactor %u not set", chn, jp.qfactor);
     }
     {
         /* The JPEG channel takes every frame VPSS sends it unless told
@@ -988,12 +961,12 @@ static int his_jpeg_create(rss_hal_ctx_t *ctx, int chn, const rss_video_config_t
             cp.frame_rate.src_frame_rate = sfps;
             cp.frame_rate.dst_frame_rate = dfps;
             if (p_ss_mpi_venc_set_chn_param(chn, &cp) != TD_SUCCESS)
-                LOG_WARN("jpeg chn %d: frame rate %d/%d not set", chn, dfps, sfps);
+                HAL_LOG_WARN("jpeg chn %d: frame rate %d/%d not set", chn, dfps, sfps);
         }
     }
     ot_mpp_chn src = {.mod_id = OT_ID_VPSS, .dev_id = HIS_VPSS_GRP, .chn_id = vsrc};
     if (p_ss_mpi_sys_bind(&src, &dst) != TD_SUCCESS) {
-        LOG_ERR("bind vpss %d -> jpeg venc %d failed", vsrc, chn);
+        HAL_LOG_ERR("bind vpss %d -> jpeg venc %d failed", vsrc, chn);
         p_ss_mpi_venc_destroy_chn(chn);
         goto out;
     }
@@ -1041,7 +1014,7 @@ static int his_jpeg_get_frame(rss_hal_ctx_t *ctx, his_chn_t *c, int chn, rss_fra
             c->packs[i].len > c->packs[i].offset ? c->packs[i].len - c->packs[i].offset : 0;
 
         if (len + n > c->jcap) { /* a cut-off JPEG is not a snapshot */
-            LOG_WARN("jpeg chn %d: frame is larger than the %u byte buffer", chn, c->jcap);
+            HAL_LOG_WARN("jpeg chn %d: frame is larger than the %u byte buffer", chn, c->jcap);
             p_ss_mpi_venc_release_stream(chn, &c->stream);
             return RSS_ERR_IO;
         }
@@ -1110,7 +1083,7 @@ static int his_enc_create_channel(void *vctx, int chn, const rss_video_config_t 
     ret = RSS_ERR_IO;
     if (p_ss_mpi_vpss_set_chn_attr(HIS_VPSS_GRP, chn, &va) != TD_SUCCESS ||
         p_ss_mpi_vpss_enable_chn(HIS_VPSS_GRP, chn) != TD_SUCCESS) {
-        LOG_ERR("vpss chn %d %ux%u failed", chn, cfg->width, cfg->height);
+        HAL_LOG_ERR("vpss chn %d %ux%u failed", chn, cfg->width, cfg->height);
         goto out;
     }
 
@@ -1147,12 +1120,12 @@ static int his_enc_create_channel(void *vctx, int chn, const rss_video_config_t 
     ea.gop_attr.normal_p.ip_qp_delta = cfg->ip_delta >= 0 ? cfg->ip_delta : 2;
 
     if (p_ss_mpi_venc_create_chn(chn, &ea) != TD_SUCCESS) {
-        LOG_ERR("venc create chn %d failed", chn);
+        HAL_LOG_ERR("venc create chn %d failed", chn);
         p_ss_mpi_vpss_disable_chn(HIS_VPSS_GRP, chn);
         goto out;
     }
     if (p_ss_mpi_sys_bind(&src, &dst) != TD_SUCCESS) {
-        LOG_ERR("bind vpss %d -> venc %d failed", chn, chn);
+        HAL_LOG_ERR("bind vpss %d -> venc %d failed", chn, chn);
         p_ss_mpi_venc_destroy_chn(chn);
         p_ss_mpi_vpss_disable_chn(HIS_VPSS_GRP, chn);
         goto out;
@@ -1202,7 +1175,7 @@ static int his_enc_start(void *vctx, int chn)
         c->started = true;
     pthread_mutex_unlock(&ctx->lock);
     if (r != TD_SUCCESS) {
-        LOG_ERR("venc start chn %d failed: 0x%08x", chn, (unsigned)r);
+        HAL_LOG_ERR("venc start chn %d failed: 0x%08x", chn, (unsigned)r);
         return RSS_ERR_IO;
     }
     return RSS_OK;
@@ -1226,7 +1199,7 @@ static int his_enc_stop(void *vctx, int chn)
         c->started = false;
     pthread_mutex_unlock(&ctx->lock);
     if (r != TD_SUCCESS) {
-        LOG_ERR("venc stop chn %d failed: 0x%08x", chn, (unsigned)r);
+        HAL_LOG_ERR("venc stop chn %d failed: 0x%08x", chn, (unsigned)r);
         return RSS_ERR_IO;
     }
     return RSS_OK;
@@ -1370,7 +1343,7 @@ static int his_enc_request_idr(void *vctx, int chn)
         r = p_ss_mpi_venc_request_idr(chn, TD_TRUE);
     pthread_mutex_unlock(&ctx->lock);
     if (r != TD_SUCCESS) {
-        LOG_ERR("venc request idr chn %d failed: 0x%08x", chn, (unsigned)r);
+        HAL_LOG_ERR("venc request idr chn %d failed: 0x%08x", chn, (unsigned)r);
         return RSS_ERR_IO;
     }
     return RSS_OK;
@@ -1564,7 +1537,7 @@ static int his_osd_create_region(void *vctx, int *handle, const rss_osd_region_t
     ra.attr.overlay.size.height = (a->height + 1) & ~1;
     ra.attr.overlay.canvas_num = 2;
     if (p_ss_mpi_rgn_create(i, &ra) != TD_SUCCESS) {
-        LOG_ERR("rgn create %d (%dx%d) failed", i, a->width, a->height);
+        HAL_LOG_ERR("rgn create %d (%dx%d) failed", i, a->width, a->height);
         pthread_mutex_unlock(&ctx->lock);
         return RSS_ERR_IO;
     }
@@ -1630,7 +1603,7 @@ static int his_osd_register_region(void *vctx, int handle, int grp)
     osd_chn_attr(o, &ca);
     r = p_ss_mpi_rgn_attach_to_chn(handle, &chn, &ca);
     if (r != TD_SUCCESS) {
-        LOG_ERR("rgn attach %d to chn %d failed: 0x%08x", handle, grp, (unsigned)r);
+        HAL_LOG_ERR("rgn attach %d to chn %d failed: 0x%08x", handle, grp, (unsigned)r);
         pthread_mutex_unlock(&ctx->lock);
         return RSS_ERR_IO;
     }
@@ -1674,7 +1647,7 @@ static int his_osd_unregister_region(void *vctx, int handle, int grp)
         o->attached = false;
     pthread_mutex_unlock(&ctx->lock);
     if (r != TD_SUCCESS) {
-        LOG_ERR("rgn detach %d from chn %d failed: 0x%08x", handle, grp, (unsigned)r);
+        HAL_LOG_ERR("rgn detach %d from chn %d failed: 0x%08x", handle, grp, (unsigned)r);
         return RSS_ERR_IO;
     }
     return RSS_OK;
@@ -1767,7 +1740,7 @@ static int his_osd_update_region_data(void *vctx, int handle, const uint8_t *dat
     bmp.height = (uint32_t)o->h;
     bmp.data = px;
     if (p_ss_mpi_rgn_set_bmp(handle, &bmp) != TD_SUCCESS) {
-        LOG_ERR("rgn set_bmp %d failed", handle);
+        HAL_LOG_ERR("rgn set_bmp %d failed", handle);
         ret = RSS_ERR_IO;
     }
     pthread_mutex_unlock(&ctx->lock);
@@ -2067,7 +2040,7 @@ static int his_ivs_register(void *vctx, int grp, int chn)
             md->vchn = i;
     }
     if (md->vchn < 0) {
-        LOG_ERR("motion: no video stream of %dx%d", md->p.width, md->p.height);
+        HAL_LOG_ERR("motion: no video stream of %dx%d", md->p.width, md->p.height);
         ret = RSS_ERR_NOENT;
     }
     pthread_mutex_unlock(&ctx->lock);
@@ -2100,14 +2073,14 @@ static int his_ivs_start(void *vctx, int chn)
         goto out;
     }
     if (p_ss_mpi_vpss_get_chn_attr(HIS_VPSS_GRP, md->vchn, &va) != TD_SUCCESS) {
-        LOG_ERR("motion: vpss get chn attr failed");
+        HAL_LOG_ERR("motion: vpss get chn attr failed");
         goto out;
     }
     if (va.depth < 1) {
         md->old_depth = va.depth;
         va.depth = 1;
         if (p_ss_mpi_vpss_set_chn_attr(HIS_VPSS_GRP, md->vchn, &va) != TD_SUCCESS) {
-            LOG_ERR("motion: vpss set chn depth failed");
+            HAL_LOG_ERR("motion: vpss set chn depth failed");
             goto out;
         }
         md->depth_set = true;
@@ -2285,7 +2258,7 @@ static int audio_load(void)
         return RSS_ERR_IO;
     for (size_t i = 0; i < sizeof(audio_libs) / sizeof(audio_libs[0]); i++) {
         if (!dlopen(audio_libs[i], RTLD_NOW | RTLD_GLOBAL)) {
-            LOG_ERR("dlopen %s: %s", audio_libs[i], dlerror());
+            HAL_LOG_ERR("dlopen %s: %s", audio_libs[i], dlerror());
             return RSS_ERR_IO;
         }
     }
@@ -2306,7 +2279,7 @@ static int acodec_ioctl(rss_hal_ctx_t *ctx, unsigned long req, const void *arg, 
     if (ctx->au.acodec_fd < 0)
         return RSS_ERR_IO;
     if (ioctl(ctx->au.acodec_fd, req, arg) != 0) {
-        LOG_WARN("acodec %s failed", what);
+        HAL_LOG_WARN("acodec %s failed", what);
         return RSS_ERR_IO;
     }
     return RSS_OK;
@@ -2362,7 +2335,7 @@ static void spk_amp(rss_hal_ctx_t *ctx, bool on)
     }
     f = fopen(path, "w");
     if (!f) {
-        LOG_WARN("speaker amp gpio %d: %s", pin, strerror(errno));
+        HAL_LOG_WARN("speaker amp gpio %d: %s", pin, strerror(errno));
         return;
     }
     fprintf(f, "%d", on != ctx->au.spk_active_low);
@@ -2439,10 +2412,10 @@ static int his_audio_init(void *vctx, const rss_audio_config_t *cfg)
         acodec_ioctl(ctx, OT_ACODEC_ENABLE_BOOSTL, &on, "boost");
         acodec_ioctl(ctx, OT_ACODEC_SET_MICL_MUTE, &off, "mic mute");
         if (p_ss_mpi_ai_set_pub_attr(0, &a) != TD_SUCCESS || p_ss_mpi_ai_enable(0) != TD_SUCCESS) {
-            LOG_ERR("ai enable failed");
+            HAL_LOG_ERR("ai enable failed");
             ret = RSS_ERR_IO;
         } else if (p_ss_mpi_ai_enable_chn(0, 0) != TD_SUCCESS) {
-            LOG_ERR("ai enable chn failed");
+            HAL_LOG_ERR("ai enable chn failed");
             p_ss_mpi_ai_disable(0);
             ret = RSS_ERR_IO;
         } else {
@@ -2540,7 +2513,7 @@ static int his_audio_read_frame(void *vctx, int dev, int chn, rss_audio_frame_t 
     if (r != TD_SUCCESS) {
         if (r == (td_s32)OT_ERR_AI_BUF_EMPTY) /* nothing arrived in time */
             return RSS_ERR_TIMEOUT;
-        LOG_ERR("ai get frame failed: 0x%08x", (unsigned)r);
+        HAL_LOG_ERR("ai get frame failed: 0x%08x", (unsigned)r);
         return RSS_ERR_IO;
     }
     frame->data = (const int16_t *)ctx->au.ai_fr.virt_addr[0];
@@ -2592,10 +2565,10 @@ static int his_ao_init(void *vctx, const rss_audio_config_t *cfg)
     ret = audio_common(ctx, cfg, &a);
     if (ret == RSS_OK) {
         if (p_ss_mpi_ao_set_pub_attr(0, &a) != TD_SUCCESS || p_ss_mpi_ao_enable(0) != TD_SUCCESS) {
-            LOG_ERR("ao enable failed");
+            HAL_LOG_ERR("ao enable failed");
             ret = RSS_ERR_IO;
         } else if (p_ss_mpi_ao_enable_chn(0, 0) != TD_SUCCESS) {
-            LOG_ERR("ao enable chn failed");
+            HAL_LOG_ERR("ao enable chn failed");
             p_ss_mpi_ao_disable(0);
             ret = RSS_ERR_IO;
         }
